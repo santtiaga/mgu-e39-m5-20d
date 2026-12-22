@@ -28,13 +28,20 @@ const TYPES = {
     segbar: ['signal', 'max'],
     mdash: [],
     sdash: ['geo', 'k', 'band', 'ticks', 'fuelSeg', 'oilSeg', 'strip', 'topEnd'],
-    e39dash: [],
-    e39needles: [],
+    e39panel: [],
+    e39dial_fuel: [],
+    e39dial_coolant: [],
+    e39dial_speed: [],
+    e39dial_tach: [],
+    e39indicators: [],
+    e39strip: [],
+    e39needle_speed: [],
+    e39needle_tach: [],
+    e39needle_side: ['signal'],
     mtach: ['side', 'y0', 'y8', 'ym', 'xm', 'kTop', 'kBot', 'wBot', 'wTop'],
     icon: ['icon'],
     swatch: [],
     swatchimg: [],
-    e39baked: [],
     boxes: ['boxes'],
     atext: ['text', 'font'],
 };
@@ -92,9 +99,8 @@ class Layouts {
             if (w.x + w.w > this.size[0] || w.y + w.h > this.size[1]) bad(at + ' runs off the ' + this.size[0] + 'x' + this.size[1] + ' display');
             if (w.class && CLASSES.indexOf(w.class) < 0) bad(at + ' has unknown class "' + w.class + '"');
             if (w.exclusive) bad(at + ' sets exclusive, which would hide everything under it (the CarPlay / Android Auto map too)');
-            if (w.type === 'e39dash' && w.mask !== undefined &&
-                !(Number.isInteger(w.mask) && w.mask >= 0 && w.mask <= 255)) {
-                bad(at + ' "mask" must be an integer from 0 to 255');
+            if (w.type === 'e39needle_side' && w.signal !== 'fuel' && w.signal !== 'coolant') {
+                bad(at + ' "signal" must be "fuel" or "coolant"');
             }
             if (w.conn !== undefined && !(Number.isInteger(w.conn) && w.conn >= 0 && w.conn <= 3)) bad(at + ' "conn" must be 0..3 (the connection to cluster-render)');
             if (w.toggle !== undefined && !/^!?[a-zA-Z0-9_]+(=[a-zA-Z0-9_]+)?$/.test(String(w.toggle))) bad(at + ' has a bad toggle "' + w.toggle + '"');

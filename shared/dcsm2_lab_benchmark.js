@@ -28,20 +28,14 @@ function loopShader(iterations) {
     ].join('\n');
 }
 
-function e39Shader(mask) {
-    const names = [
-        'E39_MASK_LOOP_408', 'E39_MASK_LOOP_427',
-        'E39_MASK_LOOP_508', 'E39_MASK_LOOP_593',
-        'E39_MASK_LOOP_648', 'E39_MASK_LOOP_801',
-        'E39_MASK_LOOP_904', 'E39_MASK_LOOP_936'
-    ];
-    const defines = names.filter((name, bit) => (mask & (1 << bit)) !== 0)
-        .map((name) => '#define ' + name).join('\n');
-    return shaders.e39dash.replace(
-        '// E39_MASK_DEFINES (expanded per widget before shader compilation)',
-        defines
-    );
-}
+const MODULAR_E39_TESTS = [
+    { name: 'e39panel', w: 1920, h: 646, uniforms: { u_size: [1920, 646], u_night: [0] } },
+    { name: 'e39dial_speed', w: 468, h: 472, uniforms: { u_size: [468, 472], u_night: [0] } },
+    { name: 'e39dial_tach', w: 468, h: 472, uniforms: { u_size: [468, 472], u_night: [0], u_ledCount: [5] } },
+    { name: 'e39strip', w: 1314, h: 110, uniforms: { u_size: [1314, 110], u_night: [0], u_svc: [5, 0], u_sel: [3, 4] } },
+    { name: 'e39needle_speed', w: 400, h: 400, uniforms: { u_size: [400, 400], u_night: [0], u_val: [0.35] } },
+    { name: 'e39needle_tach', w: 400, h: 400, uniforms: { u_size: [400, 400], u_night: [0], u_val: [0.45], u_sub: [0.48] } },
+];
 
 class Benchmark {
     constructor(client, options) {
@@ -257,34 +251,21 @@ class Benchmark {
     }
 
     async _runE39Masks() {
-        this.status('E39DASH shader isolation: masks 255 / 107 / 111 / 123 / 235');
-        const masks = [255, 107, 111, 123, 235];
-        for (let i = 0; i < masks.length; i++) {
-            const mask = masks[i];
-            const ref = this._createEffect('e39dash_mask_' + mask, 1920, 720, e39Shader(mask), null);
+        this.status('Modular E39 shader isolation (' + MODULAR_E39_TESTS.length + ' shaders)');
+        for (let i = 0; i < MODULAR_E39_TESTS.length; i++) {
+            const spec = MODULAR_E39_TESTS[i];
+            const fsSource = shaders[spec.name];
+            if (!fsSource) {
+                this.failures++;
+                this.write('RESULT FAIL label=e39_' + spec.name + ' reason="missing shader"');
+                continue;
+            }
+            const ref = this._createEffect('e39_' + spec.name, spec.w, spec.h, fsSource, spec.uniforms);
             if (!ref) continue;
-            const values = {
-                u_size: [1920, 720],
-                u_speed: [0.35],
-                u_rpm: [0.45],
-                u_rpmActual: [0.45],
-                u_fuel: [0.72],
-                u_oil: [0.48],
-                u_coolant: [0.52],
-                u_sel: [0],
-                u_svc: [5, 0],
-                u_ind: [0, 0, 0, 0],
-                u_flash: [0],
-                u_hole: [0, 0, 0, 0],
-                u_holeR: [0],
-                u_night: [0],
-                u_v2: [1]
-            };
-            Object.keys(values).forEach((name) => this.client.uniform(ref, name, values[name]));
-            await this._observe(ref, 'e39dash_mask_' + mask, 6000);
-            this._drop(ref, 'e39dash_mask_' + mask);
+            await this._observe(ref, 'e39_' + spec.name, 6000);
+            this._drop(ref, 'e39_' + spec.name);
             await this._wait(1000);
-            this.write('RESULT e39dash_mask=' + mask + ' rendererReady=' + this.client.ready);
+            this.write('RESULT e39_shader=' + spec.name + ' rendererReady=' + this.client.ready);
         }
     }
 

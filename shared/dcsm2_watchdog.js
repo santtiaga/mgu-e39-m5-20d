@@ -6,8 +6,8 @@
  * owns the display connection and exposes its availability to app clients.
  */
 const POLL_WAITING_MS = 1500;
-const POLL_AVAILABLE_MS = 5000;
-const STATUS_STALE_MS = 12000;
+const POLL_AVAILABLE_MS = 2500;
+const STATUS_STALE_MS = 9000;
 
 function parseStatus(text) {
     const match = /(?:^|\n)\s*dcsm:\s*(?:Dcsm2|DCSM provider)\s+(not available yet|not available|available)\b/i.exec(String(text || ''));

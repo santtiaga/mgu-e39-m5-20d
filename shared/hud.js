@@ -171,18 +171,21 @@ const textRaster = require('./hud_text');
 const { paintIcon } = require('./icons');
 const shaders = require('./shaders');
 const calibration = require('./calibration');
-const E39Background = require('./e39_background');
 const NeedleMotion = require('./needle_motion');
 const Car = require('./kit/car');
 
 // the widget types drawn as pixels (image layers, packed into sheets unless "own": true); the rest are shaders
-const IMAGE_TYPES = { text: true, scale: true, stripe: true, badge: true, gridlabels: true, icon: true, swatchimg: true, e39baked: true };
+const IMAGE_TYPES = { text: true, scale: true, stripe: true, badge: true, gridlabels: true, icon: true, swatchimg: true };
+const E39_BOOT_TYPES = {
+    e39panel: true, e39dial_fuel: true, e39dial_coolant: true, e39dial_speed: true, e39dial_tach: true,
+    e39indicators: true, e39strip: true, e39needle_speed: true, e39needle_tach: true, e39needle_side: true,
+};
 const STATUS_ASK_MS = 2000;      // after a rebuild: ask cluster-render for its own status text
 const LAYER_BUDGET = 8;          // conservative Apex Dash per-connection budget from on-car observations
 const MAX_CONN = 4;              // connections a layout may ask for ("conn"): 32-layer Apex Dash operating budget
 const PIXEL_BYTES = 16 * 1024 * 1024;   // cluster-render's pixel memory for every app's images together (CompositorLimits.pixel_bytes)
 const SHEET_AREA_FRAC = 4;       // the first sheet size limit: 1/4 of the target area (see the header)
-const TICK_MS = 25;              // 40 Hz: smoother analog needles and gauge motion
+const TICK_MS = 33;              // 30 Hz: smooth analog needles aligned with MGU KOMBI frame cadence
 const TEXT_MS = 200;             // text re-draws at most 5 times a second (what BMW's own readouts do)
 const DEFAULT_LOCATION = { lat: 35.2271, lon: -80.8431 }; // Charlotte, NC: for the Auto theme's sunset
 const TARGET_SIZES = { hud: [800, 480], panel: [1920, 720] };
@@ -268,6 +271,9 @@ class HudApp {
         this.started = false;
         this.stopped = false;
         this.safetyTripped = false;
+        this.rendererQuarantine = '';    // latched when cluster-render 0.9.x quarantines this app
+        this.fpsCap = 0;                 // optional fps throttle from cluster-render 0.9.x
+        this._lastTickPaint = 0;
         // Event guards are installed while the first renderer client is created,
         // so the controller must exist before _clientAt(0) wires those events.
         this.safety = createSafetyController({
@@ -286,7 +292,7 @@ class HudApp {
         this.client = this._clientAt(0);
         this.target = TARGET_SIZES[this.config.target] ? this.config.target : 'hud';
         this.dcsm2 = new DCSM2Watchdog(this.client, (state, reason, previous) => {
-            if (this.stopped || this.safetyTripped) return;
+            if (this.stopped || this.safetyTripped || this.rendererQuarantine) return;
             if (state === 'available') {
                 this.dcsm2WasAvailable = true;
                 this.log.info('DCSM2 available; display rendering may proceed');
@@ -313,12 +319,13 @@ class HudApp {
                         this.dcsm2RetryTimer = null;
                     }
                     this.dcsm2RetryLayout = null;
-                    const lostLayout = this.activeName;
+                    const lostLayout = this.activeName || (this.build && (this.build.layoutKey || this.build.layout));
                     const recovery = this.dcsm2Recovery.onLoss(lostLayout, Date.now());
                     if (recovery.rapid) {
                         const incident = new Error('DCSM2 lost ' + (recovery.layout || 'active layout') +
                             ' within ' + DCSM2Recovery.RAPID_LOSS_MS + ' ms of display (' +
-                            recovery.strikes + '/' + DCSM2Recovery.STRIKE_LIMIT + ' strikes in 60 s)');
+                            recovery.strikes + '/' + DCSM2Recovery.STRIKE_LIMIT + ' strikes in ' +
+                            Math.round(DCSM2Recovery.STRIKE_WINDOW_MS / 1000) + ' s)');
                         this.log.error(incident.message);
                         this.safety.record('DCSM2 rapid layout loss', incident);
                     }
@@ -535,7 +542,7 @@ class HudApp {
         }));
         c.on('ready', guard('ready', () => {
             this.log.info('cluster-render ready' + tag + ' (backend=' + c.backend + ')');
-            if (this.stopped || this.safetyTripped) return;
+            if (this.stopped || this.safetyTripped || this.rendererQuarantine) return;
             this._resumeBuildForConnection(ci);
             if (this.dcsm2.state === 'available') c.restoreVisibility();
             if (ci === 0) this.dcsm2.connected();
@@ -562,11 +569,35 @@ class HudApp {
             if (ev.replay) s.replayFrames++;
         }));
         c.on('diagnostic', guard('diagnostic', (ev) => {
-            if (ev.ev === 'target' || ev.ev === 'error' || (ev.ev === 'layer' && ev.state !== 'shown')) {
+            if (ev.ev === 'target' || ev.ev === 'error' || ev.ev === 'quarantine' || (ev.ev === 'layer' && ev.state !== 'shown')) {
                 let raw;
                 try { raw = JSON.stringify(ev); } catch (e) { raw = String(ev); }
                 this.log.warn('cluster-render raw event' + tag + ': ' + raw);
             }
+        }));
+        c.on('quarantine', guard('quarantine', (reason) => {
+            if (!reason) return;
+            this.log.error('cluster-render quarantined app' + tag + ': ' + reason);
+            this.rendererQuarantine = reason;
+            if (this.dcsm2RetryTimer) {
+                clearTimeout(this.dcsm2RetryTimer);
+                this.dcsm2RetryTimer = null;
+            }
+            this.dcsm2RetryLayout = null;
+            this.deferredRebuild = false;
+            this.activeName = null;
+            this.problem = 'stopped by renderer (quarantine): ' + reason;
+            this._dropLayoutLayers();
+            this._status();
+        }));
+        c.on('fps_cap', guard('fps_cap', (fps, app) => {
+            let minFps = 0;
+            this.clients.forEach((cl) => {
+                if (cl.fpsCap > 0 && (!minFps || cl.fpsCap < minFps)) minFps = cl.fpsCap;
+            });
+            this.fpsCap = minFps;
+            this.log.info('cluster-render fps_cap' + tag + ': ' + (fps > 0 ? fps + ' fps' : 'cleared') +
+                (app ? ' (app=' + app + ')' : ''));
         }));
         c.on('layer', guard('layer', (ref, state, reason) => {
             this.log.info('cluster-render layer event' + tag + ': ref ' + ref + ' ' + state + (reason ? ' (' + reason + ')' : ''));
@@ -1367,14 +1398,14 @@ class HudApp {
     /* ---------------- layers ---------------- */
 
     _rebuild() {
-        if (this.stopped || this.safetyTripped || (this.safety && this.safety.tripped())) return;
+        if (this.stopped || this.safetyTripped || this.rendererQuarantine || (this.safety && this.safety.tripped())) return;
         this._guard('rebuild', () => this._rebuildInner());
         this._status();
     }
 
     /** Keep a provider recovery from immediately rebuilding a layout that just lost DCSM2. */
     _scheduleDCSM2Rebuild() {
-        if (this.stopped || !this.deferredRebuild || this.dcsm2RetryTimer) return;
+        if (this.stopped || this.rendererQuarantine || !this.deferredRebuild || this.dcsm2RetryTimer) return;
         const name = this._layoutName();
         if (this.dcsm2RetryTimer) {
             if (name === this.dcsm2RetryLayout) return; // unrelated setting changes must not bypass the recovery backoff
@@ -1394,7 +1425,7 @@ class HudApp {
         this.dcsm2RetryTimer = setTimeout(() => {
             this.dcsm2RetryTimer = null;
             this.dcsm2RetryLayout = null;
-            if (this.stopped || !this.deferredRebuild) return;
+            if (this.stopped || this.rendererQuarantine || !this.deferredRebuild) return;
             if (this.dcsm2.state !== 'available' || !this.client.ready) return;
             const selected = this._layoutName();
             const saved = selected !== 'off' && this.dcsm2Recovery.getQuarantine(selected);
@@ -1425,7 +1456,7 @@ class HudApp {
     }
 
     _rebuildInner() {
-        if (this.safetyTripped || (this.safety && this.safety.tripped())) return;
+        if (this.safetyTripped || this.rendererQuarantine || (this.safety && this.safety.tripped())) return;
         if (!this.client.ready) return; // the 'ready' handler calls us again
         const name = this._layoutName();
         const quarantine = name !== 'off' && this.dcsm2Recovery.getQuarantine(name);
@@ -1506,7 +1537,7 @@ class HudApp {
                 if (IMAGE_TYPES[e.w.type]) { own++; px += e.w.w * e.w.h * 8; } else effects++;
             }
         });
-        if (this.safetyTripped || (this.safety && this.safety.tripped())) return;
+        if (this.safetyTripped || this.rendererQuarantine || (this.safety && this.safety.tripped())) return;
         const atlasBytes = this._atlasBytes();
         px += atlasBytes;
         // The renderer's status snapshot enumerates global layer/asset counts, but
@@ -1545,19 +1576,35 @@ class HudApp {
             if (k > LAYER_BUDGET) this.log.warn('layout "' + layout.name + '" needs ' + k + ' layers on connection ' + (ci + 1) + ', cluster-render draws at most ' + LAYER_BUDGET + ' per connection');
         });
         if (px > PIXEL_BYTES) this.log.warn('layout "' + layout.name + '" needs ' + mib(px) + ' of pixel memory; cluster-render has 16 MiB for every app together (each image counts twice)');
+        const buildStarted = Date.now();
+        // Record the layout build attempt before stage 1 is sent so an early KOMBI/DCSM2 crash
+        // still counts as a rapid loss and triggers quarantine instead of looping indefinitely.
+        this.dcsm2Recovery.noteAttempt(name, buildStarted);
         this.build = { plan: plan, index: 0, current: null, timer: null, deadlineAt: 0, remainingMs: 45000,
-            waitingConnection: null, waitingDCSM2: false, layout: layout.name, layoutKey: name, started: Date.now() };
+            waitingConnection: null, waitingDCSM2: false, layout: layout.name, layoutKey: name, started: buildStarted };
         this.log.info('layout build: staged transaction started (' + plan.length + ' renderer stages)');
         this._buildNext();
+    }
+
+    /** Image widgets that never repaint after initial sheet creation may share a sheet even when their rects overlap. */
+    _isStaticImageWidget(w) {
+        if (!w || !IMAGE_TYPES[w.type]) return false;
+        if (w.type === 'badge') return false;
+        if (w.type !== 'text') return true;
+        if (String(w.text || '').indexOf('{{') >= 0) return false;
+        if (w.colorBy || w.near || w.warn || w.hotWhen || w.coldWhen) return false;
+        if (w.id === 'v2_svc_1' || w.id === 'v2_svc_2') return false;
+        if (w.id && (w.id.indexOf('v2_prnd_g_') === 0 || w.id.indexOf('v2_gr_g_') === 0)) return false;
+        return true;
     }
 
     /**
      * The layers of a layout, in the order to make them: { kind: 'layer', w } for an effect or an "own"
      * image widget, { kind: 'sheet', klass, z, x, y, w, h, members } for a packed image layer. Widgets are
-     * taken in file order; an image widget joins the first sheet of its (class, z) group that was opened
-     * after every earlier entry of that group its rect intersects (so what overlaps it stays under it, as
-     * file order says) and whose union box with it stays within maxPx pixels, else a new sheet is opened
-     * at the end.
+     * taken in file order; an image widget joins the first sheet of its (class, z) group that preserves
+     * file-order stacking (overlapping static image widgets may share a sheet because _blit alpha-composites
+     * them in file order on initial sheet creation and they never repaint) and whose union box with it stays
+     * within maxPx pixels, else a new sheet is opened at the end.
      */
     _plan(widgets, maxPx) {
         const plan = [];
@@ -1569,13 +1616,25 @@ class HudApp {
         widgets.forEach((w) => {
             const klass = w.class || 'content', z = w.z || 0, conn = this._connOf(w);
             if (!IMAGE_TYPES[w.type] || w.own === true) { plan.push({ kind: 'layer', w, klass, z, conn }); return; }
-            let after = -1;
+            const wStatic = this._isStaticImageWidget(w);
+            let minIndex = 0;
             plan.forEach((e, i) => {
                 if (e.klass !== klass || e.z !== z || e.conn !== conn) return;
-                if (e.kind === 'layer' ? hit(e.w, w) : e.members.some((m) => hit(m, w))) after = i;
+                if (e.kind === 'layer') {
+                    if (hit(e.w, w)) minIndex = Math.max(minIndex, i + 1);
+                    return;
+                }
+                let hitAny = false, hitDynamic = false;
+                for (let k = 0; k < e.members.length; k++) {
+                    if (!hit(e.members[k], w)) continue;
+                    hitAny = true;
+                    if (!wStatic || !this._isStaticImageWidget(e.members[k])) { hitDynamic = true; break; }
+                }
+                if (hitDynamic) minIndex = Math.max(minIndex, i + 1);
+                else if (hitAny) minIndex = Math.max(minIndex, i);
             });
             let sheet = null, box = null;
-            for (let i = after + 1; i < plan.length && !sheet; i++) {
+            for (let i = minIndex; i < plan.length && !sheet; i++) {
                 const s = plan[i];
                 if (s.kind !== 'sheet' || s.klass !== klass || s.z !== z || s.conn !== conn) continue;
                 const u = union(s, w);
@@ -1591,7 +1650,7 @@ class HudApp {
     /** Create exactly one planned layer, keep it hidden, then wait for renderer confirmation. */
     _buildNext() {
         const b = this.build;
-        if (!b || this.stopped || this.safetyTripped) return;
+        if (!b || this.stopped || this.safetyTripped || this.rendererQuarantine) return;
         if (b.index >= b.plan.length) {
             this.build = null;
             clearTimeout(this.statusAskT);
@@ -1604,7 +1663,7 @@ class HudApp {
             if (renderersReady && this.dcsm2.state === 'available') {
                 this.dcsm2Recovery.noteShown(b.layoutKey || b.layout, Date.now());
             }
-            const hasE39BootWidgets = Array.from(this.widgets.values()).some((x) => x.w.type === 'e39dash' || x.w.type === 'e39needles');
+            const hasE39BootWidgets = Array.from(this.widgets.values()).some((x) => !!E39_BOOT_TYPES[x.w.type]);
             const layoutReady = hasE39BootWidgets && renderersReady && this.dcsm2.state === 'available';
             this.e39Boot.setLayoutReady(layoutReady);
             this.log.info('layout build: all ' + b.plan.length + ' stages shown in ' + (Date.now() - b.started) + ' ms' +
@@ -1776,9 +1835,30 @@ class HudApp {
         const moved = rs.map((r) => ({ x: r.x + dx, y: r.y + dy, w: r.w, h: r.h }));
         if (!s.buf) { s.c.pixels(s.ref, moved, buf); return; }
         let off = 0;
+        const dst = s.buf;
         moved.forEach((r) => {
             for (let y = 0; y < r.h; y++) {
-                buf.copy(s.buf, ((r.y + y) * s.w + r.x) * 4, off, off + r.w * 4);
+                const rowDst = ((r.y + y) * s.w + r.x) * 4;
+                for (let px = 0; px < r.w; px++) {
+                    const si = off + px * 4;
+                    const sa = buf[si + 3];
+                    if (sa === 0) continue;
+                    const di = rowDst + px * 4;
+                    const da = dst[di + 3];
+                    if (sa === 255 || da === 0) {
+                        dst[di] = buf[si];
+                        dst[di + 1] = buf[si + 1];
+                        dst[di + 2] = buf[si + 2];
+                        dst[di + 3] = sa;
+                    } else {
+                        const saF = sa / 255, daF = da / 255, inv = 1 - saF;
+                        const outA = saF + daF * inv;
+                        dst[di] = Math.round((buf[si] * saF + dst[di] * daF * inv) / outA);
+                        dst[di + 1] = Math.round((buf[si + 1] * saF + dst[di + 1] * daF * inv) / outA);
+                        dst[di + 2] = Math.round((buf[si + 2] * saF + dst[di + 2] * daF * inv) / outA);
+                        dst[di + 3] = Math.round(outA * 255);
+                    }
+                }
                 off += r.w * 4;
             }
         });
@@ -1821,25 +1901,7 @@ class HudApp {
             const base = { target: this.target, klass: w.class || 'content', z: w.z || 0, x: w.x, y: w.y, w: w.w, h: w.h, visible: false };
             if (IMAGE_TYPES[w.type]) ref = c.image(Object.assign({ iw: w.w, ih: w.h }, base));
             else {
-                let fs = w.type === 'swatch' ? calibration.SWATCH : shaders[w.type];
-                if (w.type === 'e39dash') {
-                    // The mask is compiled into the shader source, not evaluated per fragment.
-                    // Missing mask preserves the complete original E39 dash (all eight sections).
-                    const mask = Number.isInteger(w.mask) ? w.mask : 255;
-                    // Bit order follows the original E39DASH GLSL line numbers:
-                    // 0: 408 M-colour bars; 1: 427 M-emblem polygon; 2: 508 RPM warning bands;
-                    // 3: 593 RPM mark redraw; 4: 648 coolant-zone markers; 5: 801 turn arrows;
-                    // 6: 904 reset pads; 7: 936 service LED segments.
-                    const names = [
-                        'E39_MASK_LOOP_408', 'E39_MASK_LOOP_427',
-                        'E39_MASK_LOOP_508', 'E39_MASK_LOOP_593',
-                        'E39_MASK_LOOP_648', 'E39_MASK_LOOP_801',
-                        'E39_MASK_LOOP_904', 'E39_MASK_LOOP_936'
-                    ];
-                    const defines = names.filter((name, bit) => (mask & (1 << bit)) !== 0)
-                        .map((name) => '#define ' + name).join('\n');
-                    fs = fs.replace('// E39_MASK_DEFINES (expanded per widget before shader compilation)', defines);
-                }
+                const fs = w.type === 'swatch' ? calibration.SWATCH : shaders[w.type];
                 ref = c.effect(Object.assign({ fs }, base));
             }
             if (!ref) { this.log.warn('widget "' + w.id + '": layer refused'); return; }
@@ -1847,8 +1909,7 @@ class HudApp {
         const x = { w, ref, c, ci: sheet ? sheet.ci : this._connOf(w), sheet: sheet || null, last: null, lastPaint: 0, px: null };
         this.widgets.set(w.id, x);
         const t = this.theme;
-        if (w.type === 'e39baked') this._blit(x, null, E39Background.render(w.w, w.h, w.night));
-        else if (w.type === 'atext') {
+        if (w.type === 'atext') {
             const a = this._atlas(w.font, x.ci);
             x.atlas = a;
             x.cells = Math.max(1, Math.min(32, isNum(w.cells) ? Math.floor(w.cells) : Math.floor(w.w / a.cellW)));
@@ -1863,19 +1924,36 @@ class HudApp {
             }
         } else if (w.type === 'gridlabels') this._paintGridLabels(x);
         else if (w.type === 'icon') this._blit(x, null, paintIcon(w.icon, w.w, w.h, color(t, w.color || 'fg')));
-        else if (w.type === 'e39dash') {
+        else if (w.type === 'e39panel' || w.type === 'e39dial_coolant' || w.type === 'e39dial_speed') {
             c.uniform(ref, 'u_size', [w.w, w.h]);
-            c.uniform(ref, 'u_hole', this._hole(w));
-            c.uniform(ref, 'u_holeR', [this._holeRadius(w)]);
             c.uniform(ref, 'u_night', [w.night ? 1 : 0]);
-            c.uniform(ref, 'u_v2', [w.v2 ? 1 : 0]);
-            c.uniform(ref, 'u_bgOnly', [w.bgOnly ? 1 : 0]);
-            c.uniform(ref, 'u_svc', [5, 0]);
+        } else if (w.type === 'e39dial_fuel') {
+            c.uniform(ref, 'u_size', [w.w, w.h]);
+            c.uniform(ref, 'u_night', [w.night ? 1 : 0]);
+            c.uniform(ref, 'u_fuelLow', [0]);
+        } else if (w.type === 'e39dial_tach') {
+            c.uniform(ref, 'u_size', [w.w, w.h]);
+            c.uniform(ref, 'u_night', [w.night ? 1 : 0]);
+            c.uniform(ref, 'u_ledCount', [0]);
+        } else if (w.type === 'e39indicators') {
+            c.uniform(ref, 'u_size', [w.w, w.h]);
+            c.uniform(ref, 'u_night', [w.night ? 1 : 0]);
             c.uniform(ref, 'u_ind', [0, 0, 0, 0]);
             c.uniform(ref, 'u_flash', [0]);
-        } else if (w.type === 'e39needles') {
+        } else if (w.type === 'e39strip') {
             c.uniform(ref, 'u_size', [w.w, w.h]);
             c.uniform(ref, 'u_night', [w.night ? 1 : 0]);
+            c.uniform(ref, 'u_svc', [5, 0]);
+            c.uniform(ref, 'u_sel', [3, 0]);
+        } else if (w.type === 'e39needle_speed' || w.type === 'e39needle_side') {
+            c.uniform(ref, 'u_size', [w.w, w.h]);
+            c.uniform(ref, 'u_night', [w.night ? 1 : 0]);
+            c.uniform(ref, 'u_val', [0]);
+        } else if (w.type === 'e39needle_tach') {
+            c.uniform(ref, 'u_size', [w.w, w.h]);
+            c.uniform(ref, 'u_night', [w.night ? 1 : 0]);
+            c.uniform(ref, 'u_val', [0]);
+            c.uniform(ref, 'u_sub', [0]);
         } else if (w.type === 'sdash') {
             c.uniform(ref, 'u_size', [w.w, w.h]);
             c.uniform(ref, 'u_geo', w.geo);
@@ -2068,12 +2146,12 @@ class HudApp {
     }
 
     _tick() {
-        if (this.stopped || this.safetyTripped || (this.safety && this.safety.tripped())) return;
+        if (this.stopped || this.safetyTripped || this.rendererQuarantine || (this.safety && this.safety.tripped())) return;
         const now = Date.now();
         this._frameData = this.car.data();
         this.e39Boot.setMode(this.setting('e39Startup') || 'boot');
         const bootRefs = this._layerRefs();
-        const hasE39BootWidgets = Array.from(this.widgets.values()).some((x) => x.w.type === 'e39dash' || x.w.type === 'e39needles');
+        const hasE39BootWidgets = Array.from(this.widgets.values()).some((x) => !!E39_BOOT_TYPES[x.w.type]);
         const bootLayoutReady = hasE39BootWidgets && !this.build && !!this.activeName && this.activeName !== 'off' && bootRefs.length > 0 &&
             bootRefs.every((ref) => !!(ref.c && ref.c.ready)) && this.dcsm2.state === 'available';
         this.e39Boot.setLayoutReady(bootLayoutReady);
@@ -2093,19 +2171,25 @@ class HudApp {
             }
             this._smoothRpm(now);
             if (!this.client.ready || this.dcsm2.state !== 'available') return;
+            if (this.clients.some((client) => client.quarantine)) return;
             // Do not keep queuing uniforms/commands while any renderer socket is
             // backpressured. The next drain event lets the following tick resume.
             if (this.clients.some((client) => client.blocked)) {
                 this.renderStats.backpressureTicks++;
                 return;
             }
+            if (this.fpsCap > 0) {
+                const minMs = Math.floor(1000 / this.fpsCap);
+                if (this._lastTickPaint && now - this._lastTickPaint < minMs) return;
+            }
+            this._lastTickPaint = now;
             this.renderStats.frames++;
             // shift light: blink the whole bar at 8 Hz once the rpm reaches the redline
             const rpm = this._raw('rpm');
             const flashing = isNum(rpm) && rpm >= this.setting('redline') - 150;
             this.flash = flashing ? Math.floor(now / 62.5) % 2 === 0 : false;
             this.widgets.forEach((x) => {
-                if (!this.clients.some((client) => client.blocked)) {
+                if (x.c && x.c.ready && !x.c.quarantine && !this.clients.some((client) => client.blocked)) {
                     this._guard('widget ' + x.w.id, () => this._update(x, now, false));
                 }
             });
@@ -2284,77 +2368,91 @@ class HudApp {
             if (!force && q === x.last) return;
             x.last = q;
             x.c.uniform(x.ref, 'u_value', [q]);
-        } else if (w.type === 'e39dash') {
+        } else if (w.type === 'e39panel' || w.type === 'e39dial_coolant' || w.type === 'e39dial_speed') {
+            // Static matte panel & dial faces: uniforms are set once at creation (0 Hz traffic).
+            return;
+        } else if (w.type === 'e39dial_fuel') {
+            const d = this._data();
+            const sweep = this._e39Sweep(now);
+            const fuel = d.demo ? null : this._raw('fuel');
+            // Hysteresis around 15% prevents rapid amber lamp toggling on tank slosh.
+            const low = sweep > 0.6 ? 1 : (isNum(fuel) ? (x.last === 1 ? (fuel < 0.16 ? 1 : 0) : (fuel < 0.15 ? 1 : 0)) : 0);
+            if (!force && low === x.last) return;
+            x.last = low;
+            x.c.uniform(x.ref, 'u_fuelLow', [low]);
+        } else if (w.type === 'e39dial_tach') {
+            const d = this._data();
+            const sweep = this._e39Sweep(now);
+            const rpm = d.demo ? null : this._raw('rpm');
+            const rpmEff = Math.min(6000, Math.max(isNum(rpm) ? rpm : 0, sweep * 6000));
+            const ledCount = rpmEff >= 4101 ? Math.min(11, Math.floor((rpmEff - 4101) / 100) + 1) : 0;
+            if (!force && ledCount === x.last) return;
+            x.last = ledCount;
+            x.c.uniform(x.ref, 'u_ledCount', [ledCount]);
+        } else if (w.type === 'e39indicators') {
             const d = this._data();
             const sweep = this._e39Sweep(now);
             const isSweepCheck = sweep > 0.6;
-            const sp = d.demo ? null : this._raw('speed'), rpm = d.demo ? null : this._raw('rpm'), fuel = d.demo ? null : this._raw('fuel'), oil = d.demo ? null : this._raw('oil'), cool = d.demo ? null : this._raw('coolant');
+            const rpm = d.demo ? null : this._raw('rpm'), oil = d.demo ? null : this._raw('oil'), cool = d.demo ? null : this._raw('coolant');
             const stg = d.stage === 'P' ? 0 : d.stage === 'R' ? 1 : d.stage === 'N' ? 2 : (this._program(d) === 'S' ? 5 : this._program(d) === 'M' ? 6 : 3);
-            const gr = (d.stage === 'P' || d.stage === 'R' || d.stage === 'N') ? 0 : (isNum(d.gear) && d.gear >= 1 && d.gear <= 8 ? Math.round(d.gear) : (d.demo ? 1 : 0));
             const lim = this._e39LimitRpm();
             const inWarn = isNum(rpm) && ((isNum(oil) && oil < 80 && rpm >= lim) || rpm >= this.setting('redline'));
             const inLim = isNum(rpm) && rpm >= this.setting('redline');
             const fl = (sweep >= 0.85) ? 1 : (inWarn ? (Math.floor(now / (inLim ? 80 : 100)) % 3 === 2 ? 1 : 0) : 0);
-            const svc = this._e39Service();
             const glat = this._raw('gLat') || 0, glon = this._raw('gLong') || 0;
             const dscAct = (isSweepCheck || Math.hypot(glat, glon) >= 0.35 || (this.driveMode === 'sport' && this.driveVariant === 'plus')) ? 1 : 0;
             const spMode = (isSweepCheck || this.driveMode === 'sport' || stg >= 5) ? 1 : 0;
             const shSt = (isSweepCheck || inLim) ? 2 : (isNum(rpm) && rpm >= lim - 250 ? 1 : 0);
             const brkTmp = isSweepCheck ? 2 : ((glon <= -0.25 || (isNum(cool) && cool >= 112)) ? 2 : ((isNum(oil) && oil < 65) ? 1 : 0));
-            const q = (v) => Math.round(Math.min(1, Math.max(0, v)) * 500) / 500;
-            const vals = [
-                q(Math.max(isNum(sp) ? sp / (w.speedMax || 300) : 0, sweep)),
-                q(Math.max(isNum(rpm) ? rpm / (w.rpmMax || this.setting('redline')) : 0, sweep)),
-                q(Math.max(isNum(fuel) ? fuel : 0, sweep)),
-                q(Math.max(isNum(oil) ? (oil - 50) / 100 : 0, sweep)),
-                q(Math.max(isNum(cool) ? (cool - 50) / 80 : 0, sweep)),
-                stg,
-                gr,
-                fl,
-                svc.green,
-                svc.due,
-                dscAct,
-                spMode,
-                shSt,
-                brkTmp,
-                Math.min(6000, Math.max(isNum(rpm) ? rpm : 0, sweep * 6000)),
-            ];
-            const key = vals.join('|');
+            const key = dscAct + '|' + spMode + '|' + shSt + '|' + brkTmp + '|' + fl;
             if (!force && key === x.last) return;
             x.last = key;
-            x.c.uniform(x.ref, 'u_speed', [vals[0]]);
-            x.c.uniform(x.ref, 'u_rpm', [vals[1]]);
-            x.c.uniform(x.ref, 'u_fuel', [vals[2]]);
-            x.c.uniform(x.ref, 'u_oil', [vals[3]]);
-            x.c.uniform(x.ref, 'u_coolant', [vals[4]]);
-            x.c.uniform(x.ref, 'u_sel', [vals[5], vals[6]]);
-            x.c.uniform(x.ref, 'u_flash', [vals[7]]);
-            x.c.uniform(x.ref, 'u_svc', [vals[8], vals[9]]);
-            x.c.uniform(x.ref, 'u_ind', [vals[10], vals[11], vals[12], vals[13]]);
-            x.c.uniform(x.ref, 'u_rpmActual', [vals[14]]);
-        } else if (w.type === 'e39needles') {
+            x.c.uniform(x.ref, 'u_ind', [dscAct, spMode, shSt, brkTmp]);
+            x.c.uniform(x.ref, 'u_flash', [fl]);
+        } else if (w.type === 'e39strip') {
             const d = this._data();
-            const sweep = this._e39Sweep(now, d);
-            const spRaw = d.demo ? null : this._raw('speed'), sp = isNum(spRaw) ? this.needleMotion.value('speed', spRaw, now) : spRaw,
-                rpm = d.demo ? null : (isNum(this.rpmNeedleF) ? this.rpmNeedleF : this._raw('rpm')),
-                fuel = d.demo ? null : this._raw('fuel'), oil = d.demo ? null : this._raw('oil'), cool = d.demo ? null : this._raw('coolant');
-            // Keep needle inputs continuous; 1/500 quantization caused visible micro-steps.
-            const q = (v) => Math.min(1, Math.max(0, v));
-            const vals = [
-                q(Math.max(isNum(sp) ? sp / (w.speedMax || 300) : 0, sweep)),
-                q(Math.max(isNum(rpm) ? rpm / (w.rpmMax || this.setting('redline')) : 0, sweep)),
-                q(Math.max(isNum(fuel) ? fuel : 0, sweep)),
-                q(Math.max(isNum(oil) ? (oil - 50) / 100 : 0, sweep)),
-                q(Math.max(isNum(cool) ? (cool - 50) / 80 : 0, sweep)),
-            ];
-            const key = vals.join('|');
+            const stg = d.stage === 'P' ? 0 : d.stage === 'R' ? 1 : d.stage === 'N' ? 2 : (this._program(d) === 'S' ? 5 : this._program(d) === 'M' ? 6 : 3);
+            const gr = (d.stage === 'P' || d.stage === 'R' || d.stage === 'N') ? 0 : (isNum(d.gear) && d.gear >= 1 && d.gear <= 8 ? Math.round(d.gear) : (d.demo ? 1 : 0));
+            const svc = this._e39Service();
+            const key = svc.green + '|' + svc.due + '|' + stg + '|' + gr;
             if (!force && key === x.last) return;
             x.last = key;
-            x.c.uniform(x.ref, 'u_speed', [vals[0]]);
-            x.c.uniform(x.ref, 'u_rpm', [vals[1]]);
-            x.c.uniform(x.ref, 'u_fuel', [vals[2]]);
-            x.c.uniform(x.ref, 'u_oil', [vals[3]]);
-            x.c.uniform(x.ref, 'u_coolant', [vals[4]]);
+            x.c.uniform(x.ref, 'u_svc', [svc.green, svc.due]);
+            x.c.uniform(x.ref, 'u_sel', [stg, gr]);
+        } else if (w.type === 'e39needle_speed') {
+            const d = this._data();
+            const sweep = this._e39Sweep(now);
+            const spRaw = d.demo ? null : this._raw('speed');
+            const sp = isNum(spRaw) ? this.needleMotion.value('speed', spRaw, now) : spRaw;
+            const val = Math.min(1, Math.max(0, Math.max(isNum(sp) ? sp / (w.speedMax || 240) : 0, sweep)));
+            if (!force && !needleChanged(val, x.last, 0.001)) return;
+            x.last = val;
+            x.c.uniform(x.ref, 'u_val', [val]);
+        } else if (w.type === 'e39needle_tach') {
+            const d = this._data();
+            const sweep = this._e39Sweep(now);
+            const rpm = d.demo ? null : (isNum(this.rpmNeedleF) ? this.rpmNeedleF : this._raw('rpm'));
+            const oil = d.demo ? null : this._raw('oil');
+            const val = Math.min(1.2, Math.max(0, Math.max(isNum(rpm) ? rpm / (w.rpmMax || this.setting('redline')) : 0, sweep)));
+            const sub = Math.min(1, Math.max(0, Math.max(isNum(oil) ? (oil - 50) / 100 : 0, sweep)));
+            const prev = x.last || { val: null, sub: null };
+            const valChg = force || needleChanged(val, prev.val, 0.001);
+            const subChg = force || needleChanged(sub, prev.sub, 0.002);
+            if (!valChg && !subChg) return;
+            x.last = { val: valChg ? val : prev.val, sub: subChg ? sub : prev.sub };
+            if (valChg) x.c.uniform(x.ref, 'u_val', [val]);
+            if (subChg) x.c.uniform(x.ref, 'u_sub', [sub]);
+        } else if (w.type === 'e39needle_side') {
+            const d = this._data();
+            const sweep = this._e39Sweep(now);
+            const raw = d.demo ? null : this._raw(w.signal);
+            const norm = w.signal === 'coolant'
+                ? (isNum(raw) ? (raw - 50) / 80 : 0)
+                : (isNum(raw) ? raw : 0);
+            const val = Math.min(1, Math.max(0, Math.max(norm, sweep)));
+            if (!force && !needleChanged(val, x.last, 0.002)) return;
+            x.last = val;
+            x.c.uniform(x.ref, 'u_val', [val]);
         } else if (w.type === 'sdash') {
             const us = this.setting('units') === 'us';
             const sp = this._raw('speed'), rpm = this._raw('rpm'), fuel = this._raw('fuel'), oil = this._raw('oil');
@@ -2503,6 +2601,11 @@ class HudApp {
     }
 }
 
+function needleChanged(next, prev, eps) {
+    if (!isNum(prev)) return true;
+    if ((next === 0 && prev !== 0) || (next === 1 && prev !== 1)) return true;
+    return Math.abs(next - prev) >= eps;
+}
 function pad2(n) { return n < 10 ? '0' + n : String(n); }
 function mib(bytes) { return (bytes / 1048576).toFixed(1) + ' MiB'; }
 

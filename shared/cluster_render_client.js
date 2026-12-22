@@ -149,6 +149,9 @@ class ClusterRender extends EventEmitter {
         this.inbuf = Buffer.alloc(0);
         this.backend = '';
         this.targets = '';
+        this.quarantine = '';
+        this.fpsCap = 0;
+        this.fpsCapApp = '';
     }
 
     connect() {
@@ -173,6 +176,8 @@ class ClusterRender extends EventEmitter {
         this.helloReceived = false;
         this.inbuf = Buffer.alloc(0);
         this.pendingFrames.clear();
+        this._releaseFpsCap();
+        this._releaseQuarantine();
     }
 
     _open() {
@@ -229,12 +234,27 @@ class ClusterRender extends EventEmitter {
             this.ready = false;
             this.connected = false;
             this.pendingFrames.clear();
+            this._releaseFpsCap();
+            this._releaseQuarantine();
             if (wasReady) this.emit('disconnected');
             if (this.closed) return;
             const ms = BACKOFF_MS[Math.min(this.backoff, BACKOFF_MS.length - 1)];
             this.backoff++;
             this.timer = setTimeout(() => { this.timer = null; this._open(); }, ms);
         });
+    }
+
+    _releaseFpsCap() {
+        if (!this.fpsCap) return;
+        this.fpsCap = 0;
+        this.fpsCapApp = '';
+        this.emit('fps_cap', 0, '');
+    }
+
+    _releaseQuarantine() {
+        if (!this.quarantine) return;
+        this.quarantine = '';
+        this.emit('quarantine', '');
     }
 
     _data(d) {
@@ -256,7 +276,7 @@ class ClusterRender extends EventEmitter {
     }
 
     _event(ev) {
-        if (ev.ev === 'target' || ev.ev === 'layer' || ev.ev === 'error') this.emit('diagnostic', ev);
+        if (ev.ev === 'target' || ev.ev === 'layer' || ev.ev === 'error' || ev.ev === 'quarantine') this.emit('diagnostic', ev);
         if (ev.ev === 'hello') {
             this.backend = ev.backend;
             this.targets = ev.targets;
@@ -274,6 +294,14 @@ class ClusterRender extends EventEmitter {
                 ev.rendering || 'none', Number.isFinite(ev.retry_in_ms) ? ev.retry_in_ms : null, ev.disabled === 1);
         } else if (ev.ev === 'budget') {
             this.emit('budget', ev.cap_kb_per_s, ev.max_kb_per_s, ev.reason);
+        } else if (ev.ev === 'quarantine') {
+            this.quarantine = ev.reason || 'quarantined';
+            this.pendingFrames.clear();
+            this.emit('quarantine', this.quarantine);
+        } else if (ev.ev === 'fps_cap') {
+            this.fpsCap = ev.fps || 0;
+            this.fpsCapApp = this.fpsCap ? ev.app || '' : '';
+            this.emit('fps_cap', this.fpsCap, this.fpsCapApp);
         } else if (ev.ev === 'error') {
             /* a host refused is not sent again after a reconnect */
             const l = ev.op === 'host' ? this.layers.get(ev.ref) : null;
@@ -286,7 +314,10 @@ class ClusterRender extends EventEmitter {
         }
     }
 
-    _send(obj) { this._write(jsonMessage(obj)); }
+    _send(obj) {
+        if (this.quarantine && obj && obj.op !== 'drop' && obj.op !== 'status') return;
+        this._write(jsonMessage(obj));
+    }
 
     _write(m) {
         if (!this.sock || !this.connected) return;
@@ -296,7 +327,7 @@ class ClusterRender extends EventEmitter {
     /* Writes frames while the socket takes them: image changes first, then
      * the newest video frame of each layer. */
     _pump() {
-        if (!this.sock || (!this.ready && !this.replaying)) return;
+        if (!this.sock || this.quarantine || (!this.ready && !this.replaying)) return;
         this.layers.forEach((l, ref) => {
             if (this.blocked || (l.kind !== 'image' && l.kind !== 'asset') || !(l.whole || l.dirty.length)) return;
             const rects = l.whole ? [] : l.dirty;

@@ -105,6 +105,7 @@ class E39Boot {
         }
         const rising = on && !this.ignitionOn;
         const falling = !on && this.ignitionOn;
+        if (!rising && !falling) return;
         this.ignitionOn = on;
         if (rising && this.mode === 'boot') this._request('auto');
         if (falling && this.kind === 'auto') {

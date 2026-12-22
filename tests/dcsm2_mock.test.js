@@ -44,23 +44,39 @@ function run() {
     assert.strictEqual(reloaded.isQuarantined('e39_m5_v2'), true, 'quarantine survives process restart');
     assert.strictEqual(fs.existsSync(statePath + '.tmp'), false, 'atomic rename leaves no temporary file');
 
+    const DCSM2Recovery = require('../shared/dcsm2_recovery');
     const backoff = Mock.createRecovery(null, null, function () { return now; });
     backoff.noteShown('layout_a', 1000);
-    assert.strictEqual(backoff.onLoss('layout_a', 8000).delayMs, 3000, 'first retry waits 3 seconds');
-    backoff.noteShown('layout_a', 12000);
-    assert.strictEqual(backoff.onLoss('layout_a', 19000).delayMs, 10000, 'second retry waits 10 seconds');
-    backoff.noteShown('layout_a', 22000);
-    assert.strictEqual(backoff.onLoss('layout_a', 29000).delayMs, 30000, 'later retries cap at 30 seconds');
+    assert.strictEqual(backoff.onLoss('layout_a', 17000).delayMs, 3000, 'first non-rapid retry waits 3 seconds');
+    backoff.noteShown('layout_a', 20000);
+    assert.strictEqual(backoff.onLoss('layout_a', 36000).delayMs, 10000, 'second non-rapid retry waits 10 seconds');
+    backoff.noteShown('layout_a', 40000);
+    assert.strictEqual(backoff.onLoss('layout_a', 56000).delayMs, 30000, 'later non-rapid retries cap at 30 seconds');
 
     const outsideWindow = Mock.createRecovery(null, null, function () { return now; });
     outsideWindow.noteShown('layout_b', 1000);
-    assert.strictEqual(outsideWindow.onLoss('layout_b', 8001).rapid, false, 'loss after six seconds is not a strike');
-    outsideWindow.noteShown('layout_b', 62000);
-    assert.strictEqual(outsideWindow.onLoss('layout_b', 68001).strikes, 0, 'strikes expire after one minute');
+    assert.strictEqual(outsideWindow.onLoss('layout_b', 1000 + DCSM2Recovery.RAPID_LOSS_MS + 1).rapid, false,
+        'loss after RAPID_LOSS_MS is not a strike');
+    outsideWindow.noteShown('layout_b', 1000 + DCSM2Recovery.STRIKE_WINDOW_MS + 2000);
+    assert.strictEqual(outsideWindow.onLoss('layout_b', 1000 + DCSM2Recovery.STRIKE_WINDOW_MS + 2000 + DCSM2Recovery.RAPID_LOSS_MS + 1).strikes, 0,
+        'strikes expire after STRIKE_WINDOW_MS');
+
+    // Stage-1 KOMBI crash before noteShown() is ever reached must still count as rapid loss and quarantine.
+    const stage1 = Mock.createRecovery(null, null, function () { return now; });
+    stage1.noteAttempt('e39_m5_v2', 1000);
+    const s1a = stage1.onLoss('e39_m5_v2', 4000);
+    assert.strictEqual(s1a.rapid, true, 'stage-1 crash after noteAttempt counts as rapid loss');
+    assert.strictEqual(s1a.strikes, 1);
+    assert.strictEqual(s1a.quarantined, false);
+    stage1.noteAttempt('e39_m5_v2', 10000);
+    const s1b = stage1.onLoss('e39_m5_v2', 12000);
+    assert.strictEqual(s1b.rapid, true);
+    assert.strictEqual(s1b.strikes, 2);
+    assert.strictEqual(s1b.quarantined, true, 'repeated stage-1 crashes quarantine the layout without infinite reboot loop');
 
     if (fs.existsSync(statePath)) fs.unlinkSync(statePath);
     fs.rmdirSync(dir);
-    process.stdout.write('Bench DCSM2 mock + rapid-loss quarantine/backoff: OK\\n');
+    process.stdout.write('Bench DCSM2 mock + rapid-loss/stage-1 quarantine/backoff: OK\n');
 }
 
 try { run(); }

@@ -97,7 +97,7 @@ const SIGNALS = {
     accel: ['de.bmw.infotainment.vehicle.CDS2', 'statusLongitudinalAccelerationMassCenter', 'statusLateralAccelerationMassCenter'],
     gear: ['de.bmw.infrastructure.VehicleInformation', 'statusGearboxDrive', 'DataPowerTrain2'],
     torque: ['de.bmw.infotainment.drivingexcitement.FES', 'statusActualValueTorque2'],
-    condition: ['de.bmw.infrastructure.VehicleCondition', 'VehicleCondition'],
+    condition: ['de.bmw.infrastructure.VehicleCondition', 'VehicleCondition', 'vehicleConditionNoCrc'],
 };
 
 /**
@@ -174,29 +174,33 @@ class Car {
             });
         }
         const condSeen = [];
-        if (groups.includes('condition')) add('de.bmw.infrastructure.VehicleCondition', 'VehicleCondition', (v) => {
-            const raw = v && v.statusConditionVehicle, n = conditionOf(raw);
-            if (raw === undefined || raw === null) return;
-            // An explicit no-value enum still proves the live provider answered;
-            // do not let demo=auto replace unknown live vehicle state with a fake drive.
-            this.lastCar = Date.now();
-            if (condSeen.length < 16 && condSeen.indexOf(String(raw)) < 0) {
-                condSeen.push(String(raw));
-                this.log.info('vehicle state: ' + JSON.stringify(raw) + (n === undefined ? ' (not known)' : ''));
-            }
-            const wasKnown = this.live.conditionKnown;
-            const previous = this.live.condition;
-            this.live.conditionKnown = n !== undefined;
-            if (n !== undefined) {
-                // Vehicle state changes must reach the HUD immediately: the
-                // shutdown gate cannot wait for the next RPM/speed sample.
-                if (previous !== n || !wasKnown) put('condition', n, true);
-            } else if (wasKnown && !this.demoActive) {
-                // An explicit no-value state (e.g. 15) must close the gate
-                // immediately, even if the drivetrain signals are quiet.
-                this._emit(this.live, Date.now());
-            }
-        });
+        if (groups.includes('condition')) {
+            const onVehicleCondition = (v) => {
+                const raw = v && v.statusConditionVehicle, n = conditionOf(raw);
+                if (raw === undefined || raw === null) return;
+                // An explicit no-value enum still proves the live provider answered;
+                // do not let demo=auto replace unknown live vehicle state with a fake drive.
+                this.lastCar = Date.now();
+                if (condSeen.length < 16 && condSeen.indexOf(String(raw)) < 0) {
+                    condSeen.push(String(raw));
+                    this.log.info('vehicle state: ' + JSON.stringify(raw) + (n === undefined ? ' (not known)' : ''));
+                }
+                const wasKnown = this.live.conditionKnown;
+                const previous = this.live.condition;
+                this.live.conditionKnown = n !== undefined;
+                if (n !== undefined) {
+                    // Vehicle state changes must reach the HUD immediately: the
+                    // shutdown gate cannot wait for the next RPM/speed sample.
+                    if (previous !== n || !wasKnown) put('condition', n, true);
+                } else if (wasKnown && !this.demoActive) {
+                    // An explicit no-value state (e.g. 15) must close the gate
+                    // immediately, even if the drivetrain signals are quiet.
+                    this._emit(this.live, Date.now());
+                }
+            };
+            add('de.bmw.infrastructure.VehicleCondition', 'VehicleCondition', onVehicleCondition);
+            add('de.bmw.infrastructure.VehicleCondition', 'vehicleConditionNoCrc', onVehicleCondition);
+        }
         // negative torque (engine braking while the rpm falls) counts as 0
         if (groups.includes('torque')) add('de.bmw.infotainment.drivingexcitement.FES', 'statusActualValueTorque2', (v) => {
             const tq = sc('torque', v && v.actualValueTorqueCrankshaft);

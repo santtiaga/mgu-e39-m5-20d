@@ -3,8 +3,8 @@
 const fs = require('fs');
 const path = require('path');
 
-const RAPID_LOSS_MS = 6000;
-const STRIKE_WINDOW_MS = 60000;
+const RAPID_LOSS_MS = 15000;
+const STRIKE_WINDOW_MS = 120000;
 const STRIKE_LIMIT = 2;
 const RETRY_DELAYS_MS = [3000, 10000, 30000];
 
@@ -13,6 +13,7 @@ class DCSM2Recovery {
         this.statePath = statePath || null;
         this.log = log || null;
         this.now = typeof now === 'function' ? now : Date.now;
+        this.lastAttempt = null;
         this.lastShown = null;
         this.lastLossAt = 0;
         this.retryIndex = 0;
@@ -33,7 +34,7 @@ class DCSM2Recovery {
                     this.quarantined[name] = { at: item.at, reason: String(item.reason || 'repeated rapid DCSM2 loss') };
                 }
             });
-        } catch (_) { /* first launch or no quarantine file yet */ }
+        } catch (e) { /* first launch or no quarantine file yet */ }
     }
 
     _save() {
@@ -51,19 +52,30 @@ class DCSM2Recovery {
         }
     }
 
+    /** Record the start of a layout build (stage 1) so crashes before final reveal still count as rapid losses. */
+    noteAttempt(name, at) {
+        if (!name || name === 'off') return;
+        const now = Number.isFinite(at) ? at : this.now();
+        this.lastAttempt = { name: String(name), at: now };
+    }
+
     noteShown(name, at) {
         if (!name || name === 'off') return;
         const now = Number.isFinite(at) ? at : this.now();
         if (this.lastLossAt && now - this.lastLossAt > STRIKE_WINDOW_MS) this.retryIndex = 0;
-        this.lastShown = { name: String(name), at: now };
+        const entry = { name: String(name), at: now };
+        this.lastShown = entry;
+        this.lastAttempt = entry;
     }
 
     onLoss(name, at) {
         const now = Number.isFinite(at) ? at : this.now();
-        const layout = name || (this.lastShown && this.lastShown.name);
-        const rapid = !!(layout && this.lastShown && this.lastShown.name === layout &&
-            now >= this.lastShown.at && now - this.lastShown.at <= RAPID_LOSS_MS);
+        const ref = this.lastShown || this.lastAttempt;
+        const layout = name || (ref && ref.name);
+        const rapid = !!(layout && ref && ref.name === layout &&
+            now >= ref.at && now - ref.at <= RAPID_LOSS_MS);
         this.lastShown = null;
+        this.lastAttempt = null;
         this.lastLossAt = now;
         this.strikes = this.strikes.filter((t) => t > now - STRIKE_WINDOW_MS);
         if (rapid) this.strikes.push(now);

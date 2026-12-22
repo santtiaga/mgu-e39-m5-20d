@@ -909,57 +909,25 @@ void main() {
 }
 `;
 
-const E39DASH = `// E39_MASK_DEFINES (expanded per widget before shader compilation)
-// Classic analog BMW E39 M5 (1998-2003) instrument cluster in one cluster-render "effect" layer (GLSL ES 1.00):
-// Matte anthracite-grey E39 M5 gauge faces with concentric vinyl grain, 3D brushed aluminum/chrome Edition rings,
-// crisp white/ivory scale markings with subtle warm backlight, the iconic E39 M5 two-zone pre-warning LED field
-// recessed into the tachometer (driven by u_oil: ccold oil enables the amber 4000-4500 rpm band,
-// redline at 4500..5000 rpm), in-dial //M5 badge, analog Oil Temperature sub-gauge, 3D tapered red-orange needles
-// with drop shadows and stepped black/metallic hub caps, and the classic E39 High-OBC amber pixel-matrix bar at the bottom.
-// Dial positions are shifted so BMW's hardware gear box (x:1406..1597, y:342..419) sits completely in the empty gap
-// between the M5 Tachometer (right edge x=1380) and the Coolant Temp gauge (left edge x=1608).
-#ifdef GL_FRAGMENT_PRECISION_HIGH
+// ============================================================================
+// Modular BMW E39 M5 V2 (Day & Night) GLSL ES 1.00 shaders for iDrive 7 KOMBI.
+//
+// Each element lives in its own compact bounding-box layer with:
+//   - zero `for` loops (prevents RAMSES 19 / KOMBI GPU compiler & watchdog hangs)
+//   - zero `pow()` calls (avoids GLSL ES 1.00 `pow(0.0, y)` NaN / UB)
+//   - safe normalization (avoids `normalize(vec2(0.0))` NaN)
+//   - small per-shader source size (2–6 KB vs 54 KB monolithic uber-shader)
+// ============================================================================
+
+const E39_PREC = `#ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
 #else
 precision mediump float;
 #endif
-varying vec2 v_uv;
-uniform vec2 u_size;
-uniform float u_speed;    // 0..1 (0..260 km/h)
-uniform float u_rpm;      // 0..1 (needle scale)
-uniform float u_rpmActual; // actual engine rpm, independent of needle scale normalization
-uniform float u_fuel;     // 0..1
-uniform float u_oil;      // 0..1 (50..150 C)
-uniform float u_coolant;  // 0..1 (50..130 C)
-uniform vec2 u_sel;       // (stageIdx 0..6 for 'PRND SM', gear 1..6)
-uniform vec2 u_svc;       // (greenBars 0..5, dueState 0:ok, 1:due yellow, 2:overdue red+clock)
-uniform vec4 u_ind;       // (dscActive 0..1, sportMode 0..1, shiftState 0..2, brakeOrTempWarn 0..2)
-uniform float u_flash;    // 0: normal/on phase, 1: limiter/warning blink-off phase, 2: fast limiter strobe phase
-uniform vec4 u_hole;      // optional map hole
-uniform float u_holeR;
-uniform float u_night;    // 0 day (white marks), 1 night (amber backlight)
-uniform float u_v2;       // 1: version 2 (silver faces, orange-red needles, the car's three display windows)
-uniform float u_bgOnly;   // diagnostic: panel + dial face grain + metallic rings only
+`;
 
-const float PI = 3.14159265359;
+const E39_COMMON = `const float PI = 3.14159265359;
 const float D2R = 3.14159265359 / 180.0;
-
-float rpmAngle(float rpm) {
-    // Keep the visible 0-5000 scale unchanged; allow the needle to travel further up to 6000 rpm.
-    return -124.6 + (clamp(rpm, 0.0, 6000.0) / 5000.0) * 246.0;
-}
-
-float rpmZoneAngle(float rpm) {
-    float v = clamp(rpm, 0.0, 5000.0);
-    float f = v <= 2000.0 ? (v / 2000.0) * 0.32
-            : (v <= 4500.0 ? 0.32 + ((v - 2000.0) / 2500.0) * 0.60
-                           : 0.92 + ((v - 4500.0) / 500.0) * 0.08);
-    return -124.6 + f * 246.0;
-}
-
-float rpmFromAngle(float degrees) {
-    return clamp((degrees + 124.6) / 246.0, 0.0, 1.0) * 5000.0;
-}
 #define MARK_COL mix(vec3(0.937, 0.863, 0.761), vec3(1.0, 0.749, 0.388), u_night)
 #define GLOW_COL vec3(1.0, 0.478, 0.063)
 
@@ -971,7 +939,8 @@ vec4 over(vec4 top, vec4 under) {
 }
 float segD(vec2 p, vec2 a, vec2 b) {
     vec2 pa = p - a, ba = b - a;
-    float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    float denom = max(dot(ba, ba), 0.0001);
+    float h = clamp(dot(pa, ba) / denom, 0.0, 1.0);
     return length(pa - ba * h);
 }
 float sdRoundBox(vec2 p, vec4 b, float r) {
@@ -979,24 +948,18 @@ float sdRoundBox(vec2 p, vec4 b, float r) {
     vec2 q = abs(p - (b.xy + hs)) - (hs - vec2(r));
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
-float sdSquircleBox(vec2 p, vec4 b, float r) {
-    vec2 hs = b.zw * 0.5;
-    vec2 q = abs(p - (b.xy + hs)) - (hs - vec2(r));
-    vec2 outside = max(q, 0.0);
-    // Fourth-power superellipse: squircle corners instead of circular rounded-rectangle corners.
-    float corner = pow(pow(outside.x, 4.0) + pow(outside.y, 4.0), 0.25);
-    return corner + min(max(q.x, q.y), 0.0) - r;
-}
-float hash12(vec2 p) {
+`;
+
+const E39_HASH = `float hash12(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
     p3 += dot(p3, p3.yzx + 33.33);
     return fract((p3.x + p3.y) * p3.z);
 }
-float cwAngleDeg(vec2 q) {
+`;
+
+const E39_MARKS = `float cwAngleDeg(vec2 q) {
     return atan(q.x, -q.y) * 180.0 / PI;
 }
-
-// Draw a mark (tick or dot or icon) with dark drop shadow in Day mode and warm amber halo in Night mode
 vec4 addMark(float d, vec4 c) {
     if (d > 6.5) return c;
     if (u_night > 0.5) {
@@ -1008,9 +971,6 @@ vec4 addMark(float d, vec4 c) {
     }
     return c;
 }
-
-// Scale marks inherit the needle's warm glow and fine contrasting outer contour.
-// effectScale follows the physical mark width so small auxiliary dials stay proportional.
 vec4 addScaleMark(float d, float effectScale, vec4 c) {
     if (d > 14.0 * effectScale) return c;
     if (u_night > 0.5) {
@@ -1018,10 +978,8 @@ vec4 addScaleMark(float d, float effectScale, vec4 c) {
         float glowA = 0.22 * exp(-glowD / (4.8 * effectScale))
                     * (1.0 - smoothstep(8.0 * effectScale, 14.0 * effectScale, glowD));
         c = over(vec4(1.0, 0.478, 0.094, glowA), c);
-        float outlineA = (1.0 - smoothstep(0.0, 3.0 * effectScale, d))
-                       * step(0.0, d) * 0.62;
-        vec3 outlineCol = mix(vec3(0.24, 0.075, 0.035), vec3(0.30, 0.105, 0.045), u_night);
-        c = over(vec4(outlineCol, outlineA), c);
+        float outlineA = (1.0 - smoothstep(0.0, 3.0 * effectScale, d)) * step(0.0, d) * 0.62;
+        c = over(vec4(vec3(0.30, 0.105, 0.045), outlineA), c);
         c = over(vec4(MARK_COL, cov(d)), c);
     } else {
         c = over(vec4(0.0, 0.0, 0.0, 0.35 * exp(-max(d - 0.4, 0.0) / 1.4)), c);
@@ -1029,7 +987,6 @@ vec4 addScaleMark(float d, float effectScale, vec4 c) {
     }
     return c;
 }
-
 float tickDist(vec2 q, float angDeg, float r0, float r1, float hw) {
     float a = angDeg * D2R;
     vec2 dir = vec2(sin(a), -cos(a));
@@ -1038,9 +995,6 @@ float tickDist(vec2 q, float angDeg, float r0, float r1, float hw) {
     float sd = abs(dot(q, nrm));
     return max(sd - hw, max(r0 - al, al - r1));
 }
-
-// Rounded inner end toward the dial centre and minimally softened outer corners.
-// Inner cap radius equals half the tick thickness; outer corner radius is 1 layer pixel.
 float tickDistInnerRound(vec2 q, float angDeg, float r0, float r1, float hw) {
     float a = angDeg * D2R;
     vec2 dir = vec2(sin(a), -cos(a));
@@ -1051,46 +1005,37 @@ float tickDistInnerRound(vec2 q, float angDeg, float r0, float r1, float hw) {
     float sideAndOuter = max(sd - hw, al - r1);
     return max(innerCap, sideAndOuter);
 }
-
 float dotDist(vec2 q, float angDeg, float r, float rad) {
     float a = angDeg * D2R;
     vec2 pt = vec2(sin(a), -cos(a)) * r;
     return length(q - pt) - rad;
 }
+`;
 
-// 1:1 E39 M5 Bezel Ring + Dark Inner Collar + Slate-Blue/Warm-Amber Matte Face with Grain Noise
-vec4 drawRingAndFace(vec2 p, vec2 center, float R, bool big, vec4 c) {
+const E39_RING_SMALL = `vec4 drawSmallRingAndFace(vec2 p, vec2 center, float R, vec4 c) {
     vec2 q = p - center;
     float r = length(q);
     if (r > R + 18.0) return c;
-
-    // 1. Deep outer cast shadow on the cluster panel
-    float rs = length(q - vec2(0.0, 5.0));
-    if (rs < R * 1.012 + 14.0) {
-        c = over(vec4(0.0, 0.0, 0.0, 0.82 * exp(-max(rs - R * 1.005, 0.0) / 5.5)), c);
-    }
-    if (r > R + 1.0) return c;
-
-    float ringIn = big ? 0.953 : 0.925;
+    float ringIn = 0.925;
     float rf = R * (ringIn - 0.012);
-
-    // 2. Dial Face inside rf
+    if (r >= rf - 0.5) {
+        float rs = length(q - vec2(0.0, 5.0));
+        if (rs < R * 1.012 + 14.0) {
+            c = over(vec4(0.0, 0.0, 0.0, 0.82 * exp(-max(rs - R * 1.005, 0.0) / 5.5)), c);
+        }
+        if (r > R + 1.0) return c;
+    }
     if (r <= rf + 1.0) {
         float t = clamp(length(q - vec2(-R * 0.05, R * 0.15)) / rf, 0.0, 1.0);
-        vec3 f0 = mix(vec3(0.337, 0.376, 0.439), vec3(0.165, 0.082, 0.035), u_night); // #566070 / #2a1509
-        vec3 f1 = mix(vec3(0.282, 0.318, 0.373), vec3(0.082, 0.043, 0.024), u_night); // #48515f / #150b06
-        vec3 f2 = mix(vec3(0.200, 0.227, 0.271), vec3(0.031, 0.020, 0.016), u_night); // #333a45 / #080504
+        vec3 f0 = mix(vec3(0.337, 0.376, 0.439), vec3(0.165, 0.082, 0.035), u_night);
+        vec3 f1 = mix(vec3(0.282, 0.318, 0.373), vec3(0.082, 0.043, 0.024), u_night);
+        vec3 f2 = mix(vec3(0.200, 0.227, 0.271), vec3(0.031, 0.020, 0.016), u_night);
         vec3 fCol = t < 0.62 ? mix(f0, f1, t / 0.62) : mix(f1, f2, (t - 0.62) / 0.38);
-        // Fine matte grain noise
         float gr = (hash12(floor(p)) - 0.5) * mix(0.055, 0.025, u_night);
         fCol = clamp(fCol + vec3(gr), 0.0, 1.0);
-
-        // Top-lit recess shadow cast by the inner ring onto the sunken dial face
         float rSh = length(q - vec2(0.0, R * 0.035));
         float sh = smoothstep(rf * 0.86, rf * 1.02, rSh);
         fCol = mix(fCol, vec3(0.0), sh * mix(0.62, 0.80, u_night));
-
-        // Night mode: warm amber ambient scatter around hub and along scale
         if (u_night > 0.5) {
             float nh1 = clamp(1.0 - (r - R * 0.10) / (R * 0.42), 0.0, 1.0);
             fCol += vec3(1.0, 0.47, 0.12) * (0.28 * nh1 * nh1);
@@ -1099,67 +1044,22 @@ vec4 drawRingAndFace(vec2 p, vec2 center, float R, bool big, vec4 c) {
         }
         c = over(vec4(fCol, cov(r - rf)), c);
     }
-
-    // 3. Dark inner collar between bezel ring and dial face (rf .. R * ringIn)
     if (r >= rf - 1.0 && r <= R * ringIn + 1.0) {
         vec3 colCollar = mix(vec3(0.055, 0.059, 0.071), vec3(0.020, 0.012, 0.012), u_night);
-        float dCollar = max(rf - r, r - R * ringIn);
-        c = over(vec4(colCollar, cov(dCollar)), c);
+        c = over(vec4(colCollar, cov(max(rf - r, r - R * ringIn))), c);
     }
-
-    // 4. Metallic Conical-Gradient Bezel Ring (R * ringIn .. R)
     if (r >= R * ringIn - 1.0) {
         float ang = atan(q.y, q.x) + PI * 0.75;
         float w = 0.5 + 0.32 * cos(ang * 2.0) + 0.18 * sin(ang * 3.0 - 0.7);
         vec3 rLight = mix(vec3(0.933, 0.945, 0.961), vec3(0.227, 0.165, 0.118), u_night);
         vec3 rDark  = mix(vec3(0.549, 0.569, 0.612), vec3(0.078, 0.055, 0.039), u_night);
-
-        // The large bezels get a stronger polished-aluminium response; small dials stay unchanged.
-        if (big && u_night < 0.5) {
-            w = 0.5 + 0.29 * cos(ang * 2.0)
-                    + 0.17 * sin(ang * 3.0 - 0.7)
-                    + 0.12 * cos(ang * 5.0 + 0.35);
-            // Neutral satin aluminium: keep the silver grey, not paper-white.
-            rLight = vec3(0.805, 0.825, 0.855);
-            rDark = vec3(0.285, 0.315, 0.365);
-        }
         vec3 rCol = mix(rDark, rLight, clamp(w, 0.0, 1.0));
-
-        // Radial bevel (inner shadow, raised ridge, and a crisp outer metal lip).
         float u = clamp((r - R * ringIn) / (R * (1.0 - ringIn)), 0.0, 1.0);
         float inSh = clamp(1.0 - u / 0.22, 0.0, 1.0) * 0.55;
         float outSh = clamp((u - 0.80) / 0.20, 0.0, 1.0) * 0.60;
         float ridge = max(0.0, 1.0 - abs(u - 0.55) / 0.25) * 0.20;
-        if (big && u_night < 0.5) {
-            inSh = clamp(1.0 - u / 0.21, 0.0, 1.0) * 0.58;
-            outSh = clamp((u - 0.83) / 0.17, 0.0, 1.0) * 0.62;
-            ridge = max(0.0, 1.0 - abs(u - 0.52) / 0.23) * 0.23;
-
-            // Fine circumferential brushing and irregular micro-grain restore the aluminium texture.
-            float grain = (hash12(floor(p * 1.35)) - 0.5) * 0.105;
-            float brush = sin(dot(p, normalize(vec2(-q.y, q.x))) * 0.72 + ang * 2.0) * 0.018;
-            float textureMask = smoothstep(0.02, 0.12, u) * (1.0 - smoothstep(0.88, 0.99, u));
-            rCol += vec3(grain + brush) * textureMask;
-
-            // Restrained, warm-grey reflections; avoid clipped white specular streaks.
-            float upperGlint = pow(max(0.0, cos(ang - 0.42)), 15.0);
-            float lowerGlint = pow(max(0.0, cos(ang - 3.05)), 9.0);
-            float ridgeMask = smoothstep(0.22, 0.39, u) * (1.0 - smoothstep(0.65, 0.79, u));
-            rCol += vec3(0.075, 0.080, 0.090) * upperGlint * ridgeMask;
-            rCol += vec3(0.035, 0.040, 0.048) * lowerGlint * ridgeMask;
-
-            // Subtle edge catches retain the machined-metal definition without white outlines.
-            float innerLip = 1.0 - smoothstep(0.035, 0.085, u);
-            float outerLip = smoothstep(0.88, 0.96, u) * (1.0 - smoothstep(0.975, 1.0, u));
-            rCol += vec3(0.055, 0.060, 0.070) * innerLip;
-            rCol += vec3(0.070, 0.075, 0.085) * outerLip;
-        }
         rCol = mix(rCol + vec3(ridge), vec3(0.0), max(inSh, outSh));
-
-        float dRing = max(R * ringIn - r, r - R);
-        c = over(vec4(rCol, cov(dRing)), c);
-
-        // Night mode: dashed amber scale reflection along inner edge of bezel ring
+        c = over(vec4(rCol, cov(max(R * ringIn - r, r - R))), c);
         if (u_night > 0.5) {
             float dRef = abs(r - R * (ringIn + 0.012)) - R * 0.006;
             if (dRef < 3.5) {
@@ -1170,91 +1070,96 @@ vec4 drawRingAndFace(vec2 p, vec2 center, float R, bool big, vec4 c) {
     }
     return c;
 }
+`;
 
-// 3D Center Hub Cap (drawn before or after needle)
-vec4 drawHub(vec2 q, float capR, vec4 c) {
+const E39_RING_BIG = `vec4 drawBigRingAndFace(vec2 p, vec2 center, float R, vec4 c) {
+    vec2 q = p - center;
     float r = length(q);
-    if (r > capR + 8.0) return c;
-    float rs = length(q - vec2(0.0, 2.5));
-    c = over(vec4(0.0, 0.0, 0.0, 0.55 * exp(-max(rs - capR, 0.0) / 3.0)), c);
-    if (r <= capR + 1.0) {
-        float t = clamp(length(q - vec2(-capR * 0.3, -capR * 0.35)) / (capR * 1.1), 0.0, 1.0);
-        vec3 h0 = mix(vec3(0.110, 0.118, 0.137), vec3(0.031, 0.024, 0.020), u_night);
-        vec3 h1 = mix(vec3(0.047, 0.051, 0.063), vec3(0.008, 0.004, 0.004), u_night);
-        c = over(vec4(mix(h0, h1, t), cov(r - capR)), c);
-        vec3 rim = mix(vec3(1.0, 1.0, 1.0), vec3(1.0, 0.55, 0.24), u_night);
-        float rimA = mix(0.06, 0.11, u_night);
-        c = over(vec4(rim, rimA * cov(abs(r - (capR - 0.8)) - 0.6)), c);
-    }
-    return c;
-}
-
-// Authentic E39 M5 light-guide needle (drawn OVER hub cap in the real E39, with optional black stem on Oil needle)
-vec4 drawE39Needle(vec2 q, float deg, float len, float tail, float w0, float w1, float stem, vec4 c) {
-    float rad = deg * D2R;
-    vec2 dir = vec2(sin(rad), -cos(rad));
-    vec2 nrm = vec2(-dir.y, dir.x);
-
-    // 1. Cast shadow onto dial face & hub (offset +2.5, +5.0)
-    vec2 qs = q - vec2(2.5, 5.0);
-    float alS = dot(qs, dir), sdS = abs(dot(qs, nrm));
-    if (alS >= -tail - 4.0 && alS <= len + 4.0) {
-        float ts = clamp((alS + tail) / (len + tail), 0.0, 1.0);
-        float hws = mix(w0, w1, ts) * 0.5;
-        float ds = max(sdS - hws, max(-alS - tail, alS - len));
-        c = over(vec4(0.0, 0.0, 0.0, 0.38 * exp(-max(ds, 0.0) / 2.5)), c);
-    }
-
-    // 2. Needle body
-    float al = dot(q, dir), sgnSd = dot(q, nrm), sd = abs(sgnSd);
-    if (al >= -tail - 6.0 && al <= len + 6.0) {
-        float t = clamp((al + tail) / (len + tail), 0.0, 1.0);
-        float hw = mix(w0, w1, t) * 0.5;
-        float d = max(sd - hw, max(-al - tail, al - len));
-        if (u_night > 0.5 && d < 6.0 && (stem <= 0.0 || al >= -tail)) {
-            c = over(vec4(1.0, 0.478, 0.094, 0.42 * exp(-max(d, 0.0) / 3.2)), c);
+    if (r > R + 18.0) return c;
+    float ringIn = 0.953;
+    float rf = R * (ringIn - 0.012);
+    if (r >= rf - 0.5) {
+        float rs = length(q - vec2(0.0, 5.0));
+        if (rs < R * 1.012 + 14.0) {
+            c = over(vec4(0.0, 0.0, 0.0, 0.82 * exp(-max(rs - R * 1.005, 0.0) / 5.5)), c);
         }
-        if (d < 1.0) {
-            vec3 c0 = mix(vec3(1.0, 0.541, 0.259), vec3(1.0, 0.886, 0.659), u_night);
-            vec3 c1 = mix(vec3(1.0, 0.478, 0.235), vec3(1.0, 0.816, 0.541), u_night);
-            vec3 c2 = mix(vec3(0.847, 0.263, 0.165), vec3(1.0, 0.541, 0.227), u_night);
-            vec3 nCol = t < 0.33 ? mix(c0, c1, t / 0.33) : mix(c1, c2, (t - 0.33) / 0.67);
-            // Cross-wise light-guide sheen
-            float u = (sgnSd / max(hw, 0.5)) * 0.5 + 0.5;
-            float spec = max(0.0, 1.0 - abs(u - 0.35) / 0.22) * 0.22;
-            float edgeDark = max(clamp((0.25 - u) / 0.25, 0.0, 1.0), clamp((u - 0.70) / 0.30, 0.0, 1.0)) * 0.28;
-            nCol = mix(nCol + vec3(spec), vec3(0.0), edgeDark);
-            // Black stem collar on oil needle
-            if (stem > 0.0 && al <= stem) {
-                nCol = mix(nCol, vec3(0.02, 0.02, 0.024), cov(al - stem));
+        if (r > R + 1.0) return c;
+    }
+    if (r <= rf + 1.0) {
+        float t = clamp(length(q - vec2(-R * 0.05, R * 0.15)) / rf, 0.0, 1.0);
+        vec3 f0 = mix(vec3(0.337, 0.376, 0.439), vec3(0.165, 0.082, 0.035), u_night);
+        vec3 f1 = mix(vec3(0.282, 0.318, 0.373), vec3(0.082, 0.043, 0.024), u_night);
+        vec3 f2 = mix(vec3(0.200, 0.227, 0.271), vec3(0.031, 0.020, 0.016), u_night);
+        vec3 fCol = t < 0.62 ? mix(f0, f1, t / 0.62) : mix(f1, f2, (t - 0.62) / 0.38);
+        float gr = (hash12(floor(p)) - 0.5) * mix(0.055, 0.025, u_night);
+        fCol = clamp(fCol + vec3(gr), 0.0, 1.0);
+        float rSh = length(q - vec2(0.0, R * 0.035));
+        float sh = smoothstep(rf * 0.86, rf * 1.02, rSh);
+        fCol = mix(fCol, vec3(0.0), sh * mix(0.62, 0.80, u_night));
+        if (u_night > 0.5) {
+            float nh1 = clamp(1.0 - (r - R * 0.10) / (R * 0.42), 0.0, 1.0);
+            fCol += vec3(1.0, 0.47, 0.12) * (0.28 * nh1 * nh1);
+            float nh2 = 1.0 - abs(r - R * 0.75) / (R * 0.20);
+            if (nh2 > 0.0) fCol += vec3(1.0, 0.43, 0.08) * (0.10 * nh2);
+        }
+        c = over(vec4(fCol, cov(r - rf)), c);
+    }
+    if (r >= rf - 1.0 && r <= R * ringIn + 1.0) {
+        vec3 colCollar = mix(vec3(0.055, 0.059, 0.071), vec3(0.020, 0.012, 0.012), u_night);
+        c = over(vec4(colCollar, cov(max(rf - r, r - R * ringIn))), c);
+    }
+    if (r >= R * ringIn - 1.0) {
+        float ang = atan(q.y, q.x) + PI * 0.75;
+        float w = 0.5 + 0.32 * cos(ang * 2.0) + 0.18 * sin(ang * 3.0 - 0.7);
+        vec3 rLight = vec3(0.227, 0.165, 0.118);
+        vec3 rDark  = vec3(0.078, 0.055, 0.039);
+        if (u_night < 0.5) {
+            w = 0.5 + 0.29 * cos(ang * 2.0) + 0.17 * sin(ang * 3.0 - 0.7) + 0.12 * cos(ang * 5.0 + 0.35);
+            rLight = vec3(0.805, 0.825, 0.855);
+            rDark  = vec3(0.285, 0.315, 0.365);
+        }
+        vec3 rCol = mix(rDark, rLight, clamp(w, 0.0, 1.0));
+        float u = clamp((r - R * ringIn) / (R * (1.0 - ringIn)), 0.0, 1.0);
+        float inSh = clamp(1.0 - u / 0.22, 0.0, 1.0) * 0.55;
+        float outSh = clamp((u - 0.80) / 0.20, 0.0, 1.0) * 0.60;
+        float ridge = max(0.0, 1.0 - abs(u - 0.55) / 0.25) * 0.20;
+        if (u_night < 0.5) {
+            inSh = clamp(1.0 - u / 0.21, 0.0, 1.0) * 0.58;
+            outSh = clamp((u - 0.83) / 0.17, 0.0, 1.0) * 0.62;
+            ridge = max(0.0, 1.0 - abs(u - 0.52) / 0.23) * 0.23;
+            float grain = (hash12(floor(p * 1.35)) - 0.5) * 0.105;
+            vec2 tang = vec2(-q.y, q.x) / max(r, 0.001);
+            float brush = sin(dot(p, tang) * 0.72 + ang * 2.0) * 0.018;
+            float texMask = smoothstep(0.02, 0.12, u) * (1.0 - smoothstep(0.88, 0.99, u));
+            rCol += vec3(grain + brush) * texMask;
+            float ugc = max(0.0, cos(ang - 0.42));
+            float ug2 = ugc * ugc, ug4 = ug2 * ug2, ug8 = ug4 * ug4;
+            float upperGlint = ug8 * ug4 * ug2 * ugc;
+            float lgc = max(0.0, cos(ang - 3.05));
+            float lg2 = lgc * lgc, lg4 = lg2 * lg2, lg8 = lg4 * lg4;
+            float lowerGlint = lg8 * lgc;
+            float ridgeMask = smoothstep(0.22, 0.39, u) * (1.0 - smoothstep(0.65, 0.79, u));
+            rCol += vec3(0.075, 0.080, 0.090) * upperGlint * ridgeMask;
+            rCol += vec3(0.035, 0.040, 0.048) * lowerGlint * ridgeMask;
+            float innerLip = 1.0 - smoothstep(0.035, 0.085, u);
+            float outerLip = smoothstep(0.88, 0.96, u) * (1.0 - smoothstep(0.975, 1.0, u));
+            rCol += vec3(0.055, 0.060, 0.070) * innerLip + vec3(0.070, 0.075, 0.085) * outerLip;
+        }
+        rCol = mix(rCol + vec3(ridge), vec3(0.0), max(inSh, outSh));
+        c = over(vec4(rCol, cov(max(R * ringIn - r, r - R))), c);
+        if (u_night > 0.5) {
+            float dRef = abs(r - R * (ringIn + 0.012)) - R * 0.006;
+            if (dRef < 3.5) {
+                float dash = smoothstep(-0.2, 0.3, sin(atan(q.y, q.x) * 36.0));
+                c = over(vec4(1.0, 0.588, 0.196, 0.48 * dash * exp(-max(dRef, 0.0) / 1.5)), c);
             }
-            c = over(vec4(nCol, cov(d)), c);
         }
     }
     return c;
 }
+`;
 
-// Vector Icons in GLSL (1:1 from e39_demo)
-float sdOilCan(vec2 p, vec2 ctr, float w) {
-    float u = w / 20.0;
-    vec2 q = (p - (ctr - vec2(10.0 * u, 4.0 * u))) / u;
-    if (q.x < -1.0 || q.x > 22.0 || q.y < -1.5 || q.y > 9.5) return 10.0;
-    // Main oil can body (trapezoid + spout)
-    float dBody = max(max(3.0 - q.y, q.y - 7.6), max(4.6 - q.x, q.x - 13.4));
-    // Spout from (13.2, 3.0)..(13.4, 7.6) to (18.1, 1.4)
-    float dSpout = segD(q, vec2(12.5, 5.2), vec2(18.1, 1.4)) - 1.1;
-    // Cap on top
-    float dCap = max(segD(q, vec2(9.5, 1.2), vec2(9.5, 3.2)) - 1.3, segD(q, vec2(7.2, 0.2), vec2(11.8, 0.2)) - 0.75);
-    dCap = min(dCap, segD(q, vec2(7.2, 0.2), vec2(11.8, 0.2)) - 0.75);
-    // Handle on left
-    float dH1 = segD(q, vec2(4.6, 4.6), vec2(1.6, 3.2)) - 0.75;
-    float dH2 = segD(q, vec2(1.6, 3.2), vec2(0.6, 4.6)) - 0.75;
-    // Oil drop at tip
-    float dDrop = length(q - vec2(19.6, 4.6)) - 0.9;
-    return min(min(min(dBody, dSpout), min(dH1, dH2)), min(dDrop, segD(q, vec2(7.2, 0.4), vec2(11.8, 0.4)) - 0.75)) * u;
-}
-
-float sdThermo(vec2 p, vec2 ctr, float h, bool waves) {
+const E39_THERMO = `float sdThermo(vec2 p, vec2 ctr, float h, bool waves) {
     float u = h / 10.0;
     vec2 q = (p - ctr) / u;
     if (abs(q.x) > 9.0 || abs(q.y) > 8.0) return 10.0;
@@ -1275,39 +1180,201 @@ float sdThermo(vec2 p, vec2 ctr, float h, bool waves) {
     }
     return d * u;
 }
+`;
 
+// 1. Static full-width matte panel backdrop (1920x646, y <= STRIP_Y, 0 Hz updates, 0 loops).
+const E39PANEL = E39_PREC + `varying vec2 v_uv;
+uniform vec2 u_size;
+uniform float u_night;
+` + E39_COMMON + `
+vec4 drawTurnArrow(vec2 p, vec2 ctr, float dirSign, vec3 slotCol, float ghostA, vec4 c) {
+    vec2 ap = p - ctr;
+    ap.x *= dirSign;
+    if (abs(ap.x) >= 38.0 || abs(ap.y) >= 34.0) return c;
+    float dStem = sdRoundBox(ap, vec4(-19.0, -12.0, 23.0, 24.0), 1.2);
+    float dHead = max(max(4.0 - ap.x, (ap.x - ap.y - 29.0) * 0.70710678), (ap.x + ap.y - 29.0) * 0.70710678);
+    float backingD = min(dStem, dHead) - 8.0;
+    c = over(vec4(slotCol, cov(backingD)), c);
+    float innerShadow = 0.42 * exp(-max(-backingD, 0.0) / 3.5) * cov(backingD);
+    c = over(vec4(vec3(0.075, 0.078, 0.085), innerShadow), c);
+    float dArrow = min(
+        min(segD(ap, vec2(-19.0, -12.0), vec2(4.0, -12.0)),
+            segD(ap, vec2(4.0, -12.0), vec2(4.0, -25.0))),
+        min(segD(ap, vec2(4.0, -25.0), vec2(29.0, 0.0)),
+            min(segD(ap, vec2(29.0, 0.0), vec2(4.0, 25.0)),
+                min(segD(ap, vec2(4.0, 25.0), vec2(4.0, 12.0)),
+                    min(segD(ap, vec2(4.0, 12.0), vec2(-19.0, 12.0)),
+                        segD(ap, vec2(-19.0, 12.0), vec2(-19.0, -12.0))))))
+    ) - 2.2;
+    float arrowBackingD = dArrow - 2.0;
+    c = over(vec4(slotCol, cov(arrowBackingD)), c);
+    float arrowInnerShadow = 0.42 * exp(-max(-arrowBackingD, 0.0) / 3.5) * cov(arrowBackingD);
+    c = over(vec4(vec3(0.075, 0.078, 0.085), arrowInnerShadow), c);
+    return over(vec4(1.0, 1.0, 1.0, ghostA * cov(dArrow)), c);
+}
+
+void main() {
+    vec2 p = v_uv * u_size;
+    float gy = clamp((p.y - 43.0) / 603.0, 0.0, 1.0);
+    vec3 p0 = mix(vec3(0.086, 0.094, 0.110), vec3(0.035, 0.027, 0.024), u_night);
+    vec3 p1 = mix(vec3(0.059, 0.063, 0.075), vec3(0.020, 0.016, 0.016), u_night);
+    vec4 c = vec4(mix(p1, p0, 1.0 - abs(gy - 0.55) * 1.8), 1.0);
+
+    // Horizontal display strip divider line (y = 538)
+    if (p.x >= 110.0 && p.x <= 1810.0 && abs(p.y - 538.0) < 1.5) {
+        c = over(vec4(mix(vec3(0.051, 0.055, 0.067), vec3(0.020, 0.016, 0.016), u_night), cov(abs(p.y - 538.0) - 0.8)), c);
+    }
+
+    // Recessed center indicator slots & circular reset pads
+    vec3 slotCol = mix(vec3(0.055, 0.059, 0.071), vec3(0.020, 0.016, 0.016), u_night);
+    if (p.x >= 796.0 && p.x <= 984.0) {
+        if (p.y >= 106.0 && p.y <= 166.0) c = over(vec4(slotCol, cov(sdRoundBox(p, vec4(852.0, 110.0, 76.0, 52.0), 10.0))), c);
+        if (p.y >= 452.0 && p.y <= 512.0) c = over(vec4(slotCol, cov(sdRoundBox(p, vec4(800.0, 456.0, 180.0, 52.0), 8.0))), c);
+    }
+    if (p.y >= 462.0 && p.y <= 510.0) {
+        if (abs(p.x - 392.0) < 24.0) c = over(vec4(slotCol, cov(length(p - vec2(392.0, 486.0)) - 21.0)), c);
+        if (abs(p.x - 1388.0) < 24.0) c = over(vec4(slotCol, cov(length(p - vec2(1388.0, 486.0)) - 21.0)), c);
+    }
+
+    // Recessed inactive turn-arrow lenses
+    if (p.y >= 188.0 && p.y <= 260.0) {
+        float ghostA = mix(0.05, 0.02, u_night);
+        c = drawTurnArrow(p, vec2(358.0, 224.0), -1.0, slotCol, ghostA, c);
+        c = drawTurnArrow(p, vec2(1436.0, 224.0), 1.0, slotCol, ghostA, c);
+    }
+
+    // Subtle cover glass diagonal sheen
+    float gLine = (p.x - 250.0) * 0.65 + (p.y - 80.0);
+    if (gLine > 0.0 && gLine < 420.0) {
+        float gAl = sin(gLine / 420.0 * PI) * mix(0.032, 0.010, u_night);
+        c = over(vec4(mix(vec3(0.78, 0.84, 1.0), vec3(1.0, 0.78, 0.62), u_night), gAl), c);
+    }
+    gl_FragColor = c;
+}
+`;
+
+// 2. Fuel dial face, metallic ring, scale marks, fuel-pump icon & reserve lamp (280x284 at 105,258).
+const E39DIAL_FUEL = E39_PREC + `varying vec2 v_uv;
+uniform vec2 u_size;
+uniform float u_night;
+uniform float u_fuelLow;
+` + E39_COMMON + E39_HASH + E39_MARKS + E39_RING_SMALL + `
 float sdPump(vec2 p, vec2 ctr, float h) {
     float u = h / 12.0;
     vec2 q = (p - ctr) / u;
     if (abs(q.x) > 8.5 || abs(q.y) > 8.0) return 10.0;
-    float body = sdRoundBox(q, vec4(-4.6, -6.0, 7.4, 11.0), 0.8);
-    float win = sdRoundBox(q, vec4(-3.3, -4.7, 4.8, 3.6), 0.2);
-    body = max(body, -win);
+    float body = max(sdRoundBox(q, vec4(-4.6, -6.0, 7.4, 11.0), 0.8),
+                     -sdRoundBox(q, vec4(-3.3, -4.7, 4.8, 3.6), 0.2));
     float base = sdRoundBox(q, vec4(-5.6, 5.0, 9.4, 1.2), 0.1);
     float hose = min(
         min(segD(q, vec2(2.8, -0.6), vec2(4.4, -0.6)), segD(q, vec2(4.4, -0.6), vec2(4.4, 3.8))),
-        min(segD(q, vec2(4.4, 3.8), vec2(6.8, 3.8)), min(segD(q, vec2(6.8, 3.8), vec2(6.8, -2.6)), segD(q, vec2(6.8, -2.6), vec2(4.6, -5.0))))
+        min(segD(q, vec2(4.4, 3.8), vec2(6.8, 3.8)),
+            min(segD(q, vec2(6.8, 3.8), vec2(6.8, -2.6)), segD(q, vec2(6.8, -2.6), vec2(4.6, -5.0))))
     ) - 0.55;
     return min(min(body, base), hose) * u;
 }
 
-// ///M emblem redrawn as a flat vector interpretation of screenshots/IMG_1571.jpg.
-// Keep the established logo height and anchor; all artwork geometry is rebuilt from the reference.
-vec2 mLogoVertex(int i) {
-    // Angular M silhouette, normalized to a 1.48 x 1.00 box.
-    if (i == 0) return vec2(0.00, 1.00);
-    if (i == 1) return vec2(0.30, 0.00);
-    if (i == 2) return vec2(0.62, 0.00);
-    if (i == 3) return vec2(0.68, 0.47);
-    if (i == 4) return vec2(0.96, 0.00);
-    if (i == 5) return vec2(1.25, 0.00);
-    if (i == 6) return vec2(1.48, 1.00);
-    if (i == 7) return vec2(1.12, 1.00);
-    if (i == 8) return vec2(1.08, 0.50);
-    if (i == 9) return vec2(0.84, 1.00);
-    if (i == 10) return vec2(0.54, 1.00);
-    if (i == 11) return vec2(0.49, 0.50);
-    return vec2(0.36, 1.00);
+void main() {
+    vec2 p = v_uv * u_size;
+    vec2 center = vec2(140.0, 140.0);
+    float R = 118.0;
+    vec2 q = p - center;
+    if (dot(q, q) > (R + 18.0) * (R + 18.0)) { gl_FragColor = vec4(0.0); return; }
+    vec4 c = drawSmallRingAndFace(p, center, R, vec4(0.0));
+    vec2 pq = p - (center + vec2(0.0, R * 0.44));
+    float dTicks = min(
+        min(tickDist(pq, -54.0, R * 0.74, R * 0.88, R * 0.015),
+            tickDist(pq,  54.0, R * 0.74, R * 0.88, R * 0.015)),
+        tickDist(pq, 0.0, R * 0.80, R * 0.95, R * 0.015)
+    );
+    float dDots = min(dotDist(pq, -27.0, R * 0.88, R * 0.033),
+                      dotDist(pq,  27.0, R * 0.88, R * 0.033));
+    float dPump = sdPump(p, center + vec2(R * 0.02, -R * 0.16), R * 0.26);
+    c = addScaleMark(dTicks, R * 0.030 / 8.56, c);
+    c = addScaleMark(dDots, R * 0.030 / 8.56, c);
+    c = addMark(dPump, c);
+
+    vec2 resQ = q - vec2(-R * 0.63, R * 0.17);
+    float resLen = length(resQ);
+    float dRes = resLen - R * 0.095;
+    if (dRes < 6.0) {
+        if (u_fuelLow > 0.5) {
+            vec3 rCol = vec3(1.0, 0.831, 0.0);
+            c = over(vec4(rCol, 0.45 * exp(-max(dRes, 0.0) / 3.0)), c);
+            c = over(vec4(rCol, cov(dRes)), c);
+        } else {
+            vec3 rOff = mix(vec3(0.105, 0.12, 0.145), vec3(0.008, 0.009, 0.011), u_night);
+            c = over(vec4(rOff, mix(0.95, 0.85, u_night) * cov(dRes)), c);
+            float rimFade = exp(-max(-dRes, 0.0) / 3.2) * (1.0 - smoothstep(0.0, 1.0, dRes));
+            vec2 resDir = resQ / max(resLen, 0.001);
+            float shadowSide = smoothstep(-0.35, 0.65, dot(resDir, vec2(0.5692, 0.8222)));
+            c = over(vec4(vec3(0.0), rimFade * shadowSide * mix(0.34, 0.42, u_night)), c);
+        }
+    }
+    gl_FragColor = c;
+}
+`;
+
+// 3. Coolant dial face, metallic ring, blue/red zone arcs & thermo icon (278x284 at 1597,258; static 0 Hz).
+const E39DIAL_COOLANT = E39_PREC + `varying vec2 v_uv;
+uniform vec2 u_size;
+uniform float u_night;
+` + E39_COMMON + E39_HASH + E39_MARKS + E39_RING_SMALL + E39_THERMO + `
+float coolantZoneArc(float radius, float angle, float R, float aMin, float aMax) {
+    float radialDist = abs(radius - (R * 0.80 + 1.5)) - (R * 0.070 + 0.5);
+    float edgeDist = radius * sin((angle - aMax) * D2R);
+    float startDist = radius * sin((aMin - angle) * D2R);
+    float cornerRadius = 2.0;
+    vec2 arcCorner = vec2(radialDist, max(edgeDist, startDist)) + vec2(cornerRadius);
+    float dArc = min(max(arcCorner.x, arcCorner.y), 0.0) + length(max(arcCorner, vec2(0.0))) - cornerRadius;
+    return max(dArc, radius - R * 0.90);
+}
+
+void main() {
+    vec2 p = v_uv * u_size;
+    vec2 center = vec2(138.0, 140.0);
+    float R = 118.0;
+    vec2 q = p - center;
+    if (dot(q, q) > (R + 18.0) * (R + 18.0)) { gl_FragColor = vec4(0.0); return; }
+    vec4 c = drawSmallRingAndFace(p, center, R, vec4(0.0));
+    vec2 pq = p - (center + vec2(0.0, R * 0.44));
+    float radius = length(pq);
+    float angle = atan(pq.x, -pq.y) / D2R;
+    float dBlue = coolantZoneArc(radius, angle, R, -52.5, -40.5);
+    if (dBlue < 1.0) c = over(vec4(0.145098, 0.588235, 0.854902, cov(dBlue)), c);
+    float dRed = coolantZoneArc(radius, angle, R, 32.5, 52.5);
+    if (dRed < 1.0) c = over(vec4(0.812, 0.239, 0.200, cov(dRed)), c);
+
+    float dTicks = min(tickDist(pq, -54.5, R * 0.74, R * 0.88, R * 0.014),
+                       tickDist(pq,  54.5, R * 0.74, R * 0.88, R * 0.014));
+    float dDots = min(dotDist(pq, -18.0, R * 0.895, R * 0.033),
+                      dotDist(pq,  18.0, R * 0.895, R * 0.033));
+    float dThermo = sdThermo(p, center + vec2(-R * 0.02, -R * 0.065), R * 0.20, true);
+    c = addScaleMark(dTicks, R * 0.028 / 8.56, c);
+    c = addScaleMark(dDots, R * 0.028 / 8.56, c);
+    c = addMark(dThermo, c);
+    gl_FragColor = c;
+}
+`;
+
+// 4. Speedometer dial face, machined bezel, 0..240 km/h scale & loop-free ///M emblem (468x472 at 391,61; static 0 Hz).
+const E39DIAL_SPEED = E39_PREC + `varying vec2 v_uv;
+uniform vec2 u_size;
+uniform float u_night;
+` + E39_COMMON + E39_HASH + E39_MARKS + E39_RING_BIG + `
+float edgeSD(vec2 p, vec2 a, vec2 b) {
+    vec2 e = b - a;
+    return ((p.x - a.x) * e.y - (p.y - a.y) * e.x) / max(length(e), 0.0001);
+}
+float sdQuad(vec2 p, vec2 a, vec2 b, vec2 c, vec2 d) {
+    return max(max(edgeSD(p, a, b), edgeSD(p, b, c)), max(edgeSD(p, c, d), edgeSD(p, d, a)));
+}
+float sdTri(vec2 p, vec2 a, vec2 b, vec2 c) {
+    return max(max(edgeSD(p, a, b), edgeSD(p, b, c)), edgeSD(p, c, a));
+}
+vec4 drawMStripe(vec2 p, float x0, float w, float y0, float y1, vec3 col, vec4 c) {
+    float d = max(max(x0 - p.x, p.x - (x0 + w)), max(y0 - p.y, p.y - y1));
+    return d < 1.0 ? over(vec4(col, cov(d)), c) : c;
 }
 vec4 drawMLogo(vec2 p, vec2 ctr, float h, vec4 c) {
     float sk = 0.42, w = h * 0.36, gap = h * 0.02;
@@ -1315,463 +1382,199 @@ vec4 drawMLogo(vec2 p, vec2 ctr, float h, vec4 c) {
     if (p.y < y0 - 1.5 || p.y > y1 + 1.5) return c;
     float xStart = ctr.x - h * 1.42;
     if (p.x < xStart - 4.0 || p.x > xStart + h * 2.86) return c;
-    float u = (y1 - p.y) / h;
-
-    // Three flat, sharply cut parallelograms, matching the reference artwork.
-    #ifdef E39_MASK_LOOP_408
-for (int i = 0; i < 3; i++) {
-        float xi = xStart + float(i) * (w + gap) + sk * h * u;
-        float dx = max(xi - p.x, p.x - (xi + w));
-        float dy = max(y0 - p.y, p.y - y1);
-        float d = max(dx, dy);
-        if (d < 1.0) {
-            vec3 sc = i == 0 ? vec3(0.055, 0.635, 0.808)
-                    : i == 1 ? vec3(0.204, 0.157, 0.494)
-                             : vec3(0.890, 0.102, 0.157);
-            c = over(vec4(sc, cov(d)), c);
-        }
-    }
-#endif // E39_MASK_LOOP_408
-
-    // Solid cool-grey M; no glow, shadow, gradient, or theme-dependent tint.
-    float mx0 = xStart + h * 1.28;
-    vec2 mp = vec2((p.x - mx0) / h, (p.y - y0) / h);
+    float shift = sk * (y1 - p.y);
+    c = drawMStripe(p, xStart + shift, w, y0, y1, vec3(0.055, 0.635, 0.808), c);
+    c = drawMStripe(p, xStart + (w + gap) + shift, w, y0, y1, vec3(0.204, 0.157, 0.494), c);
+    c = drawMStripe(p, xStart + 2.0 * (w + gap) + shift, w, y0, y1, vec3(0.890, 0.102, 0.157), c);
+    vec2 mp = vec2((p.x - (xStart + h * 1.28)) / h, (p.y - y0) / h);
     if (mp.x >= -0.05 && mp.x <= 1.53 && mp.y >= -0.05 && mp.y <= 1.05) {
-        float edge = 1e4;
-        bool inside = false;
-        #ifdef E39_MASK_LOOP_427
-for (int i = 0; i < 13; i++) {
-            vec2 a = mLogoVertex(i);
-            vec2 b = mLogoVertex(i == 12 ? 0 : i + 1);
-            edge = min(edge, segD(mp, a, b));
-            bool crosses = (a.y > mp.y) != (b.y > mp.y);
-            if (crosses) {
-                float xHit = a.x + (b.x - a.x) * (mp.y - a.y) / (b.y - a.y);
-                if (mp.x < xHit) inside = !inside;
-            }
-        }
-#endif // E39_MASK_LOOP_427
-        float signedD = (inside ? -edge : edge) * h;
-        c = over(vec4(0.718, 0.729, 0.741, cov(signedD)), c);
+        float d1 = sdQuad(mp, vec2(0.00, 1.00), vec2(0.30, 0.00), vec2(0.49, 0.50), vec2(0.36, 1.00));
+        float d2 = sdQuad(mp, vec2(0.30, 0.00), vec2(0.62, 0.00), vec2(0.68, 0.47), vec2(0.49, 0.50));
+        float d3 = sdQuad(mp, vec2(0.49, 0.50), vec2(0.68, 0.47), vec2(0.84, 1.00), vec2(0.54, 1.00));
+        float d4 = sdQuad(mp, vec2(0.68, 0.47), vec2(0.96, 0.00), vec2(1.25, 0.00), vec2(1.08, 0.50));
+        float d5 = sdTri(mp, vec2(0.68, 0.47), vec2(1.08, 0.50), vec2(0.84, 1.00));
+        float d6 = sdQuad(mp, vec2(1.25, 0.00), vec2(1.48, 1.00), vec2(1.12, 1.00), vec2(1.08, 0.50));
+        float dM = min(min(min(d1, d2), min(d3, d4)), min(d5, d6)) * h;
+        c = over(vec4(0.718, 0.729, 0.741, cov(dM)), c);
     }
-    return c;
-}
-
-// Main large E39 M5 dial (Speedo on left, M5 Tach with Oil Temp sub-gauge & pre-warning LED band on right)
-vec4 mainDial(vec2 p, vec2 center, float R, float val, bool isTach, float subVal, vec4 c) {
-    vec2 q = p - center;
-    float r = length(q);
-    if (r > R + 18.0) return c;
-
-    // 1. Ring, Dark Inner Collar & Matte Slate-Blue / Night Face
-    c = drawRingAndFace(p, center, R, true, c);
-
-    float ang = cwAngleDeg(q);
-
-    if (!isTach) {
-        // ---- SPEEDOMETER (0..240 km/h, -128 deg at 0, +133 deg at 240) ----
-        // 10-km/h minor marks and 20-km/h major ticks across the same full sweep.
-        // Extend the inner draw guard so the full inward half of minor-dot halos is not clipped.
-        if (r > R * 0.715 && r < R * 0.90) {
-            float vApprox = (ang - (-128.0)) * (240.0 / 261.0);
-            float idx = clamp(floor(vApprox / 10.0 + 0.5), 0.0, 24.0);
-            float aTick = -128.0 + idx * 10.0 * (261.0 / 240.0);
-            // Keep 0 km/h as the logical origin, but do not draw its tick.
-            if (idx > 0.5) {
-                float dM = 10.0;
-                if (mod(idx, 2.0) < 0.5) {
-                    dM = tickDistInnerRound(q, aTick, R * 0.77, R * 0.875, R * 0.0155);
-                } else {
-                    dM = dotDist(q, aTick, R * 0.77, R * 0.0185);
-                }
-                c = addScaleMark(dM, R * 0.031 / 8.56, c);
-            }
-        }
-        // Stop pin is rendered in the needle overlay so the needle cannot hide its inner edge.
-        // Slanted ///M logo at y + 0.43 R (hub & needle drawn in E39NEEDLES above dial numbers)
-        c = drawMLogo(p, center + vec2(0.0, R * 0.43), R * 0.092, c);
-    } else {
-        // ---- TACHOMETER (0..5000 rpm; linear angular allocation) ----
-        // Main ticks every 1000 rpm; intermediate dots every 500 rpm. Linear from 0 to 5000 rpm.
-        if (r > R * 0.70 && r < R * 0.90) {
-            float kApprox = rpmFromAngle(ang) / 500.0;
-            float k = clamp(floor(kApprox + 0.5), 0.0, 10.0);
-            float rpmTick = k * 500.0;
-            float aTick = rpmAngle(rpmTick);
-            float dM = 10.0;
-            if (abs(k - 9.0) < 0.1) {
-                // 4500 rpm dot is centered on the same radius as the inner ends of the 4000/5000 rpm ticks.
-                dM = dotDist(q, aTick, R * 0.768, R * 0.018);
-            } else if (mod(k, 2.0) < 0.5) {
-                float r0 = rpmTick >= 4000.0 ? R * 0.768 : R * 0.77;
-                dM = tickDistInnerRound(q, aTick, r0, R * 0.875, R * 0.0155);
-            } else {
-                // All half-step dots (500–4500 rpm) share the inner-end radius of the main ticks.
-                if (k <= 5.0) {
-                    dM = dotDist(q, aTick, R * 0.768, R * 0.018);
-                } else {
-                    dM = dotDist(q, aTick, R * 0.768, R * 0.018);
-                }
-            }
-            // 4000–5000 rpm marks are drawn once, after the warning bands, in the overlay pass below.
-            if (rpmTick < 4000.0) c = addScaleMark(dM, R * 0.031 / 8.56, c);
-        }
-
-        // 2. Fixed 500-rpm warning bands: amber 4000-4500, red 4500-5000.
-        // Evaluate each rounded band independently, including its complete glow perimeter.
-        float a4 = rpmAngle(4000.0);
-        float a45 = rpmAngle(4500.0);
-        float a5 = rpmAngle(5000.0);
-        #ifdef E39_MASK_LOOP_508
-for (int zi = 0; zi < 2; zi++) {
-            bool redZone = zi == 1;
-            float a0 = redZone ? a45 : a4;
-            float a1 = redZone ? a5 : a45;
-            float ro = R * 0.875;
-            float th = R * 0.088;
-            // Preserve the 13.5 px outer gaps; use 6.75 px on both sides of 4500 rpm.
-            // All four corners remain rounded by exactly 2 px.
-            float aStart = a0 + (redZone ? 6.75 : 13.5) / (ro * D2R);
-            float aEnd = a1 - (redZone ? 13.5 : 6.75) / (ro * D2R);
-            float aMid = 0.5 * (aStart + aEnd);
-            float halfArc = 0.5 * (aEnd - aStart) * D2R * ro;
-            vec2 bandP = vec2((ang - aMid) * D2R * ro, r - (ro - th * 0.5 - 2.0));
-            vec2 bandHalf = vec2(halfArc, th * 0.5);
-            vec2 bandQ = abs(bandP) - (bandHalf - vec2(2.0));
-            float dZone = length(max(bandQ, 0.0)) + min(max(bandQ.x, bandQ.y), 0.0) - 2.0;
-            // Use the same rounded-rectangle SDF as the visible band for its halo.
-            // This keeps the glow offset identical on the inner/outer edges and at both ends.
-            float dZoneGlow = dZone;
-            // The thin amber inlay halo uses the same 2 px rounded end geometry.
-            vec2 coreHalf = vec2(max(halfArc - 5.0, 2.0), th * 0.24);
-            vec2 coreQ = abs(bandP) - (coreHalf - vec2(1.0));
-            float dCoreGlow = length(max(coreQ, 0.0)) + min(max(coreQ.x, coreQ.y), 0.0) - 1.0;
-            float dCore = dCoreGlow;
-            vec3 zoneCol = redZone ? vec3(1.0, 0.20, 0.17) : vec3(1.0, 0.64, 0.12);
-            vec3 coreCol = redZone ? vec3(1.0, 0.48, 0.40) : mix(zoneCol, vec3(1.0, 0.86, 0.43), 0.28);
-
-            // Warning-band halos are enabled only in Night mode; keep the short bands crisp in Classic/day mode.
-            if (u_night > 0.5) {
-                // The outer halo follows the exact SDF of the rendered band, without a cutoff mask.
-                if (dZoneGlow < 14.0) {
-                    c = over(vec4(zoneCol, 0.40 * exp(-max(dZoneGlow, 0.0) / 3.4)), c);
-                }
-                // The inlay halo follows its own matching rounded shape.
-                if (redZone && dCoreGlow < 14.0) {
-                    c = over(vec4(coreCol, 0.33 * exp(-max(dCoreGlow, 0.0) / 3.8)), c);
-                }
-            }
-
-            // Keep the original visible geometry and 2 px corner treatment unchanged.
-            if (dZone < 8.5) {
-                c = over(vec4(zoneCol, 0.88 * cov(dZone)), c);
-                float coreProfile = 1.0 - smoothstep(-5.0, 3.0, dCore);
-                if (redZone) c = over(vec4(coreCol, 0.29 * coreProfile), c);
-            }
-        }
-#endif // E39_MASK_LOOP_508
-        // Keep the original nine LED positions across 4100-5000 rpm and append two more at the same pitch.
-        // The eleven segments activate at 4101, 4201 ... 5101 and 5201 rpm.
-        // Preserve the original arc radius, thickness, segment width, gaps and 2 px corner treatment.
-        const float SHIFT_LEDS = 11.0;
-        const float BASE_SHIFT_LEDS = 9.0;
-        float ledGap = 3.0;
-        float ledR = R * 0.934 + 2.0; // Move shift LEDs 2 px toward the grey bezel ring.
-        float ledTh = R * 0.026;
-        // The first nine LEDs retain their exact positions, aligned to the 4100/5000 range edges.
-        float tickHalfWidth = R * 0.0155;
-        float tickSideAngle = asin(clamp(tickHalfWidth / ledR, 0.0, 0.999)) / D2R;
-        float ledArcStart = rpmAngle(4100.0) - tickSideAngle;
-        float ledArcEnd = a5 + tickSideAngle;
-        float ledSpan = ledArcEnd - ledArcStart;
-        float ledGapAngle = ledGap / (ledR * D2R);
-        // Size segments using the original nine-LED span; the two new segments continue at identical pitch.
-        float ledWidth = (ledSpan - ledGapAngle * (BASE_SHIFT_LEDS - 1.0)) / BASE_SHIFT_LEDS;
-        float ledStep = ledWidth + ledGapAngle;
-        float ledExtendedEnd = ledArcEnd + ledStep * (SHIFT_LEDS - BASE_SHIFT_LEDS);
-        float ledIdx = floor(clamp((ang - ledArcStart) / ledStep, 0.0, SHIFT_LEDS - 0.0001));
-        float ledStart = ledArcStart + ledIdx * ledStep;
-        float ledEnd = ledStart + ledWidth;
-        float ledDA = max(ledStart - ang, ang - ledEnd) * D2R * ledR;
-        float ledDR = max(ledR - ledTh - r, r - ledR);
-        float ledD = max(ledDA, ledDR);
-        float ledRpm = u_rpmActual;
-        float ledThreshold = 4101.0 + ledIdx * 100.0;
-        float ledMaskPad = 12.0 / (ledR * D2R);
-        bool ledGlowOn = ledRpm >= ledThreshold;
-        bool ledOn = ang >= ledArcStart && ang <= ledExtendedEnd && ledGlowOn;
-        if (ang >= ledArcStart - ledMaskPad && ang <= ledExtendedEnd + ledMaskPad && r > ledR - ledTh - 15.0 && r < ledR + ledTh + R * 0.004) {
-            bool ledRed = ledIdx >= SHIFT_LEDS * 0.5;
-            vec3 ledCol = ledRed ? vec3(1.0, 0.16, 0.10) : vec3(1.0, 0.72, 0.12);
-            float ledAlpha = ledOn ? 0.98 : 0.12;
-            if (ledGlowOn) c = over(vec4(ledCol, 0.42 * exp(-max(ledD, 0.0) / 2.6)), c);
-            c = over(vec4(ledCol, ledAlpha * cov(ledD)), c);
-        }
-
-        // Redraw 4000, 4500 and 5000 rpm marks on top of the coloured bands.
-        #ifdef E39_MASK_LOOP_593
-for (int ti = 0; ti < 3; ti++) {
-            float rpmMark = 4000.0 + float(ti) * 500.0;
-            float aMark = rpmAngle(rpmMark);
-            float dMark = ti == 1
-                ? dotDist(q, aMark, R * 0.768, R * 0.018)
-                : tickDistInnerRound(q, aMark, R * 0.768, R * 0.875, R * 0.0155);
-            if (ti == 1) c = addScaleMark(dMark, R * 0.031 / 8.56, c);
-            else c = addScaleMark(dMark, R * 0.031 / 8.56, c);
-        }
-#endif // E39_MASK_LOOP_593
-
-        // 3. Oil Temp Sub-Dial (pivot at center + (0, 0.40 R), sweeping downwards 237 deg -> 123 deg)
-        vec2 oilC = center + vec2(0.0, R * 0.40);
-        vec2 oq = p - oilC;
-        float orad = length(oq);
-        if (orad < R * 0.62) {
-            float dOilTicks = min(
-                min(tickDist(oq, 237.0, R * 0.455, R * 0.555, R * 0.013),
-                    tickDist(oq, 123.0, R * 0.455, R * 0.555, R * 0.013)),
-                tickDist(oq, 180.0, R * 0.405, R * 0.500, R * 0.013)
-            );
-            float dOilDots = min(dotDist(oq, 208.5, R * 0.425, R * 0.0185),
-                                 dotDist(oq, 151.5, R * 0.425, R * 0.0185));
-            float dOilIcons = min(sdOilCan(p, oilC + vec2(-R * 0.085, R * 0.205), R * 0.17),
-                                  sdThermo(p, oilC + vec2(R * 0.118, R * 0.205), R * 0.085, false));
-            c = addScaleMark(dOilTicks, R * 0.026 / 8.56, c);
-            c = addScaleMark(dOilDots, R * 0.026 / 8.56, c);
-            c = addMark(dOilIcons, c);
-
-            // Oil stop pin at 244 deg, 0.36 R
-            float aOPin = 244.0 * D2R;
-            vec2 pOPin = vec2(sin(aOPin), -cos(aOPin)) * (R * 0.36);
-            c = over(vec4(0.027, 0.031, 0.039, cov(length(oq - pOPin) - R * 0.020)), c);
-        }
-
-        // Main tach stop pin below 0 (hubs & needles drawn in E39NEEDLES above dial numbers)
-        float aTPin = (-124.6 - 6.5) * D2R;
-        vec2 pTPin = vec2(sin(aTPin), -cos(aTPin)) * (R * 0.60);
-        c = over(vec4(0.027, 0.031, 0.039, cov(length(q - pTPin) - R * 0.022)), c);
-    }
-    return c;
-}
-
-// Small outer E39 M5 dials (Fuel on left, Coolant Temp on right) with lowered pivot (y + 0.44 R)
-vec4 sideDial(vec2 p, vec2 center, float R, float val, bool isTemp, vec4 c) {
-    vec2 q = p - center;
-    float r = length(q);
-    if (r > R + 16.0) return c;
-
-    c = drawRingAndFace(p, center, R, false, c);
-
-    vec2 piv = center + vec2(0.0, R * 0.44);
-    vec2 pq = p - piv;
-
-    if (isTemp) {
-        // Slanted Blue (-45.5 deg) and Red (+45.5 deg) zone blocks around piv at 0.80 R
-        #ifdef E39_MASK_LOOP_648
-for (int s = -1; s <= 1; s += 2) {
-            // Keep the original marker position and angle.
-            float a = float(s) * 45.5 * D2R;
-            vec2 dir = vec2(sin(a), -cos(a));
-            vec2 nrm = vec2(-dir.y, dir.x);
-            vec2 pt = piv + dir * (R * 0.80);
-            vec2 lq = vec2(dot(p - pt, nrm), -dot(p - pt, dir));
-            // The red hot-zone marker is a broad, tapered OEM-style block rather than
-            // the narrow rounded dash used by the first pass. Keep the blue marker unchanged.
-            float dPatch;
-            if (s > 0) {
-                // Red zone: inner edge moved inward by 2 px; outer edge remains fixed.
-                // Rotate the complete arc 1 degree counter-clockwise around the dial center.
-                float radius = length(pq);
-                float angle = atan(pq.x, -pq.y) / D2R;
-                float radialDist = abs(radius - (R * 0.80 + 1.5)) - (R * 0.070 + 0.5);
-                // Positive angle is clockwise in this coordinate convention.
-                float edgeDist = radius * sin((angle - 52.5) * D2R);
-                float startDist = radius * sin((32.5 - angle) * D2R);
-                // Inset only the four corner regions; keep the straight inner, outer,
-                // start and end edges on their specified geometry.
-                float cornerRadius = 2.0;
-                vec2 arcCorner = vec2(radialDist, max(edgeDist, startDist))
-                               + vec2(cornerRadius);
-                float dArc = min(max(arcCorner.x, arcCorner.y), 0.0)
-                           + length(max(arcCorner, vec2(0.0))) - cornerRadius;
-                // Keep the marker visible inside the dial face; positive distance is outside.
-                dPatch = max(dArc, radius - R * 0.90);
-            } else {
-                // Blue cold-zone arc: mirror the red arc across the dial's vertical axis.
-                // Match its radial thickness, 2 px corner radius and outer-face clipping.
-                float radius = length(pq);
-                float angle = atan(pq.x, -pq.y) / D2R;
-                float radialDist = abs(radius - (R * 0.80 + 1.5)) - (R * 0.070 + 0.5);
-                float edgeDist = radius * sin((angle + 40.5) * D2R);
-                float cornerRadius = 2.0;
-                float startDist = radius * sin((-52.5 - angle) * D2R);
-                vec2 arcCorner = vec2(radialDist, max(edgeDist, startDist))
-                               + vec2(cornerRadius);
-                float dArc = min(max(arcCorner.x, arcCorner.y), 0.0)
-                           + length(max(arcCorner, vec2(0.0))) - cornerRadius;
-                dPatch = max(dArc, radius - R * 0.90);
-            }
-            if (dPatch < 1.0) {
-                vec3 pCol = s < 0 ? vec3(0.145098, 0.588235, 0.854902)
-                                  : vec3(0.812, 0.239, 0.200);
-                c = over(vec4(pCol, cov(dPatch)), c);
-            }
-        }
-#endif // E39_MASK_LOOP_648
-        // Scale ticks and dots, separated from the thermometer icon.
-        float dTicks = min(tickDist(pq, -54.5, R * 0.74, R * 0.88, R * 0.014),
-                           tickDist(pq,  54.5, R * 0.74, R * 0.88, R * 0.014));
-        float dDots = min(dotDist(pq, -18.0, R * 0.895, R * 0.033),
-                          dotDist(pq,  18.0, R * 0.895, R * 0.033));
-        float dThermo = sdThermo(p, center + vec2(-R * 0.02, -R * 0.065), R * 0.20, true);
-        c = addScaleMark(dTicks, R * 0.028 / 8.56, c);
-        c = addScaleMark(dDots, R * 0.028 / 8.56, c);
-        c = addMark(dThermo, c);
-    } else {
-        // Fuel ticks and dots, separated from the fuel-pump icon.
-        float dTicks = min(
-            min(tickDist(pq, -54.0, R * 0.74, R * 0.88, R * 0.015),
-                tickDist(pq,  54.0, R * 0.74, R * 0.88, R * 0.015)),
-            tickDist(pq, 0.0, R * 0.80, R * 0.95, R * 0.015)
-        );
-
-        // Place each marker halfway between adjacent fuel ticks, on the arc through their outer tips.
-        float dDots = min(dotDist(pq, -27.0, R * 0.88, R * 0.033),
-                          dotDist(pq,  27.0, R * 0.88, R * 0.033));
-        float dPump = sdPump(p, center + vec2(R * 0.02, -R * 0.16), R * 0.26);
-        c = addScaleMark(dTicks, R * 0.030 / 8.56, c);
-        c = addScaleMark(dDots, R * 0.030 / 8.56, c);
-        c = addMark(dPump, c);
-
-        // Fuel reserve warning lamp (bottom-left of fuel dial: center + (-0.63 R, +0.17 R), radius 0.095 R)
-        float dRes = length(q - vec2(-R * 0.63, R * 0.17)) - R * 0.095;
-        if (dRes < 6.0) {
-            if (val < 0.15) {
-                vec3 rCol = vec3(1.0, 0.831, 0.0);
-                c = over(vec4(rCol, 0.45 * exp(-max(dRes, 0.0) / 3.0)), c);
-                c = over(vec4(rCol, cov(dRes)), c);
-            } else {
-                // Dark unlit lens: keep it visibly below the dial-face brightness.
-                vec3 rOff = mix(vec3(0.105, 0.12, 0.145), vec3(0.008, 0.009, 0.011), u_night);
-                float aOff = mix(0.95, 0.85, u_night);
-                c = over(vec4(rOff, aOff * cov(dRes)), c);
-
-                // Directional inner shadow: softly darken the lower-right inner rim.
-                vec2 resQ = q - vec2(-R * 0.63, R * 0.17);
-                float rimFade = exp(-max(-dRes, 0.0) / 3.2)
-                              * (1.0 - smoothstep(0.0, 1.0, dRes));
-                float shadowSide = smoothstep(-0.35, 0.65,
-                                              dot(normalize(resQ), normalize(vec2(0.45, 0.65))));
-                float innerShadow = rimFade * shadowSide * mix(0.34, 0.42, u_night);
-                c = over(vec4(vec3(0.0), innerShadow), c);
-            }
-        }
-    }
-
-    // Hub and needle are drawn in E39NEEDLES above dial numbers
-    return c;
-}
-
-// Recessed Display Window
-vec4 drawWin(vec2 p, vec4 rect, bool isLamp, vec4 c) {
-    // The four lower information displays use a fourth-power superellipse (squircle) cutout.
-    float d = sdSquircleBox(p, rect, 15.0);
-    float glowA = exp(-max(d, 0.0) / 14.0)
-                * (1.0 - smoothstep(0.0, 28.0, d))
-                * u_night * 0.055;
-    c = over(vec4(vec3(1.0, 0.34, 0.16), glowA), c);
-    if (d > 2.0) return c;
-    vec3 bg = isLamp ? mix(vec3(0.047, 0.051, 0.059), vec3(0.020, 0.016, 0.016), u_night)
-                     : mix(vec3(0.039, 0.031, 0.031), vec3(0.031, 0.016, 0.012), u_night);
-    c = over(vec4(bg, cov(d)), c);
-    // Uniform warm ambient glow across the entire recessed window surface.
-    float interiorGlowA = u_night * 0.0225 * cov(d);
-    c = over(vec4(vec3(1.0, 0.29, 0.12), interiorGlowA), c);
-    float bAl = mix(0.05, 0.018, u_night);
-    c = over(vec4(1.0, 1.0, 1.0, bAl * cov(abs(d) - 0.6)), c);
     return c;
 }
 
 void main() {
     vec2 p = v_uv * u_size;
-    // 1. Page background & inner matte panel
-    vec3 pageCol = mix(vec3(0.039, 0.043, 0.051), vec3(0.012, 0.012, 0.012), u_night);
-    vec4 c = vec4(pageCol, 1.0);
-
-    // Inner matte panel now fills the complete 1920x720 screen.
-    float dPan = max(abs(p.x - 960.0) - 960.0, abs(p.y - 360.0) - 360.0);
-    if (dPan < 2.0) {
-        float gy = clamp((p.y - 43.0) / 620.0, 0.0, 1.0);
-        vec3 p0 = mix(vec3(0.086, 0.094, 0.110), vec3(0.035, 0.027, 0.024), u_night);
-        vec3 p1 = mix(vec3(0.059, 0.063, 0.075), vec3(0.020, 0.016, 0.016), u_night);
-        vec3 pCol = mix(p1, p0, 1.0 - abs(gy - 0.55) * 1.8);
-        float gr = (hash12(floor(p)) - 0.5) * mix(0.018, 0.008, u_night);
-        c = over(vec4(clamp(pCol + vec3(gr), 0.0, 1.0), cov(dPan)), c);
-        c = over(vec4(0.0, 0.0, 0.0, 0.70 * cov(abs(dPan) - 1.2)), c);
-    }
-
-    // Isolated diagnostic background: keep only the textured panel and the four
-    // machined dial rings/faces. No scales, labels, windows, indicators or needles.
-    if (u_bgOnly > 0.5) {
-        c = drawRingAndFace(p, vec2(245.0, 398.0), 118.0, false, c);
-        c = drawRingAndFace(p, vec2(1735.0, 398.0), 118.0, false, c);
-        c = drawRingAndFace(p, vec2(625.0, 295.0), 214.0, true, c);
-        c = drawRingAndFace(p, vec2(1155.0, 295.0), 214.0, true, c);
-        gl_FragColor = c;
-        return;
-    }
-
-    // Horizontal display strip divider line (y = 538)
-    if (p.x >= 110.0 && p.x <= 1810.0 && abs(p.y - 538.0) < 1.5) {
-        c = over(vec4(mix(vec3(0.051, 0.055, 0.067), vec3(0.020, 0.016, 0.016), u_night), cov(abs(p.y - 538.0) - 0.8)), c);
-    }
-
-    // Indicator slots between main dials (Upper Shift/Sport slot top center, DSC/Brake/Temp bay bottom center)
-    vec3 slotCol = mix(vec3(0.055, 0.059, 0.071), vec3(0.020, 0.016, 0.016), u_night);
-    c = over(vec4(slotCol, cov(sdRoundBox(p, vec4(852.0, 110.0, 76.0, 52.0), 10.0))), c);
-    c = over(vec4(slotCol, cov(sdRoundBox(p, vec4(800.0, 456.0, 180.0, 52.0), 8.0))), c);
-    // BMW E39 turn arrows: use the same subdued, flat recessed finish as the upper center indicator slot.
-    float ghostA = mix(0.05, 0.02, u_night);
-    // Keep the existing arrow geometry and exact placement; only the inactive backing material changes.
-    #ifdef E39_MASK_LOOP_801
-for (int s = -1; s <= 1; s += 2) {
-        vec2 ap = p - vec2(s < 0 ? 358.0 : 1436.0, 224.0);
-        ap.x *= float(s);
-        if (abs(ap.x) < 38.0 && abs(ap.y) < 34.0) {
-            float dStem = sdRoundBox(ap, vec4(-19.0, -12.0, 23.0, 24.0), 1.2);
-            float dHead = max(max(4.0 - ap.x, (ap.x - ap.y - 29.0) * 0.70710678), (ap.x + ap.y - 29.0) * 0.70710678);
-            float dLens = min(dStem, dHead);
-
-            // Flat, solid inactive lens: same colour and coverage treatment as the indicator slot.
-            float backingD = dLens - 8.0;
-            c = over(vec4(slotCol, cov(backingD)), c);
-
-            // Subtle dark-gray inner shadow, fading inward from the backing edge.
-            float innerShadow = 0.42 * exp(-max(-backingD, 0.0) / 3.5) * cov(backingD);
-            c = over(vec4(vec3(0.075, 0.078, 0.085), innerShadow), c);
-
-            // Retain the thin, faint E39 outline as a separate surface detail.
-            float dArrow = min(
-                min(segD(ap, vec2(-19.0, -12.0), vec2(4.0, -12.0)),
-                    segD(ap, vec2(4.0, -12.0), vec2(4.0, -25.0))),
-                min(segD(ap, vec2(4.0, -25.0), vec2(29.0, 0.0)),
-                    min(segD(ap, vec2(29.0, 0.0), vec2(4.0, 25.0)),
-                        min(segD(ap, vec2(4.0, 25.0), vec2(4.0, 12.0)),
-                            min(segD(ap, vec2(4.0, 12.0), vec2(-19.0, 12.0)),
-                                segD(ap, vec2(-19.0, 12.0), vec2(-19.0, -12.0))))))
-            ) - 2.2;
-            // Inner turn-arrow stroke uses the same recessed backing and inner-shadow finish as the inactive shift-up chevron.
-            float arrowBackingD = dArrow - 2.0;
-            c = over(vec4(slotCol, cov(arrowBackingD)), c);
-            float arrowInnerShadow = 0.42 * exp(-max(-arrowBackingD, 0.0) / 3.5) * cov(arrowBackingD);
-            c = over(vec4(vec3(0.075, 0.078, 0.085), arrowInnerShadow), c);
-            c = over(vec4(1.0, 1.0, 1.0, ghostA * cov(dArrow)), c);
+    vec2 center = vec2(234.0, 234.0);
+    float R = 214.0;
+    vec2 q = p - center;
+    float r = length(q);
+    if (r > R + 18.0) { gl_FragColor = vec4(0.0); return; }
+    vec4 c = drawBigRingAndFace(p, center, R, vec4(0.0));
+    if (r > R * 0.715 && r < R * 0.90) {
+        float ang = cwAngleDeg(q);
+        float idx = clamp(floor(((ang + 128.0) * (240.0 / 261.0)) / 10.0 + 0.5), 0.0, 24.0);
+        if (idx > 0.5) {
+            float aTick = -128.0 + idx * 10.0 * (261.0 / 240.0);
+            float dM = mod(idx, 2.0) < 0.5
+                ? tickDistInnerRound(q, aTick, R * 0.77, R * 0.875, R * 0.0155)
+                : dotDist(q, aTick, R * 0.77, R * 0.0185);
+            c = addScaleMark(dM, R * 0.031 / 8.56, c);
         }
     }
-#endif // E39_MASK_LOOP_801
-    // Upper center slot (890, 136): Shift-up chevron + M-Sport status bar (u_ind.y = sportMode, u_ind.z = shiftState 0..2)
-    vec2 sp = p - vec2(890.0, 132.0);
+    c = drawMLogo(p, center + vec2(0.0, R * 0.43), R * 0.092, c);
+    gl_FragColor = c;
+}
+`;
+
+// 5. Tachometer dial face, machined bezel, 0..5000 RPM scale, warning bands, 11 shift LEDs & oil sub-dial (468x472 at 921,61).
+const E39DIAL_TACH = E39_PREC + `varying vec2 v_uv;
+uniform vec2 u_size;
+uniform float u_night;
+uniform float u_ledCount;
+` + E39_COMMON + E39_HASH + E39_MARKS + E39_RING_BIG + E39_THERMO + `
+float rpmAngle(float rpm) {
+    return -124.6 + (clamp(rpm, 0.0, 6000.0) / 5000.0) * 246.0;
+}
+float rpmFromAngle(float degrees) {
+    return clamp((degrees + 124.6) / 246.0, 0.0, 1.0) * 5000.0;
+}
+float sdOilCan(vec2 p, vec2 ctr, float w) {
+    float u = w / 20.0;
+    vec2 q = (p - (ctr - vec2(10.0 * u, 4.0 * u))) / u;
+    if (q.x < -1.0 || q.x > 22.0 || q.y < -1.5 || q.y > 9.5) return 10.0;
+    float dBody = max(max(3.0 - q.y, q.y - 7.6), max(4.6 - q.x, q.x - 13.4));
+    float dSpout = segD(q, vec2(12.5, 5.2), vec2(18.1, 1.4)) - 1.1;
+    float dH1 = segD(q, vec2(4.6, 4.6), vec2(1.6, 3.2)) - 0.75;
+    float dH2 = segD(q, vec2(1.6, 3.2), vec2(0.6, 4.6)) - 0.75;
+    float dDrop = length(q - vec2(19.6, 4.6)) - 0.9;
+    float dCap = segD(q, vec2(7.2, 0.4), vec2(11.8, 0.4)) - 0.75;
+    return min(min(min(dBody, dSpout), min(dH1, dH2)), min(dDrop, dCap)) * u;
+}
+vec4 drawWarnBand(float r, float ang, float R, float a0, float a1, bool redZone, vec4 c) {
+    float ro = R * 0.875;
+    float th = R * 0.088;
+    float aStart = a0 + (redZone ? 6.75 : 13.5) / (ro * D2R);
+    float aEnd = a1 - (redZone ? 13.5 : 6.75) / (ro * D2R);
+    float aMid = 0.5 * (aStart + aEnd);
+    float halfArc = 0.5 * (aEnd - aStart) * D2R * ro;
+    vec2 bandP = vec2((ang - aMid) * D2R * ro, r - (ro - th * 0.5 - 2.0));
+    vec2 bandQ = abs(bandP) - (vec2(halfArc, th * 0.5) - vec2(2.0));
+    float dZone = length(max(bandQ, 0.0)) + min(max(bandQ.x, bandQ.y), 0.0) - 2.0;
+    vec2 coreQ = abs(bandP) - (vec2(max(halfArc - 5.0, 2.0), th * 0.24) - vec2(1.0));
+    float dCore = length(max(coreQ, 0.0)) + min(max(coreQ.x, coreQ.y), 0.0) - 1.0;
+    vec3 zoneCol = redZone ? vec3(1.0, 0.20, 0.17) : vec3(1.0, 0.64, 0.12);
+    vec3 coreCol = redZone ? vec3(1.0, 0.48, 0.40) : mix(zoneCol, vec3(1.0, 0.86, 0.43), 0.28);
+    if (u_night > 0.5) {
+        if (dZone < 14.0) c = over(vec4(zoneCol, 0.40 * exp(-max(dZone, 0.0) / 3.4)), c);
+        if (redZone && dCore < 14.0) c = over(vec4(coreCol, 0.33 * exp(-max(dCore, 0.0) / 3.8)), c);
+    }
+    if (dZone < 8.5) {
+        c = over(vec4(zoneCol, 0.88 * cov(dZone)), c);
+        if (redZone) c = over(vec4(coreCol, 0.29 * (1.0 - smoothstep(-5.0, 3.0, dCore))), c);
+    }
+    return c;
+}
+
+void main() {
+    vec2 p = v_uv * u_size;
+    vec2 center = vec2(234.0, 234.0);
+    float R = 214.0;
+    vec2 q = p - center;
+    float r = length(q);
+    if (r > R + 18.0) { gl_FragColor = vec4(0.0); return; }
+    vec4 c = drawBigRingAndFace(p, center, R, vec4(0.0));
+    float ang = cwAngleDeg(q);
+
+    if (r > R * 0.70 && r < R * 0.90) {
+        float k = clamp(floor(rpmFromAngle(ang) / 500.0 + 0.5), 0.0, 10.0);
+        float rpmTick = k * 500.0;
+        if (rpmTick < 4000.0) {
+            float aTick = rpmAngle(rpmTick);
+            float dM = mod(k, 2.0) < 0.5
+                ? tickDistInnerRound(q, aTick, R * 0.77, R * 0.875, R * 0.0155)
+                : dotDist(q, aTick, R * 0.768, R * 0.018);
+            c = addScaleMark(dM, R * 0.031 / 8.56, c);
+        }
+    }
+
+    float a4 = rpmAngle(4000.0), a45 = rpmAngle(4500.0), a5 = rpmAngle(5000.0);
+    if (r > R * 0.72 && r < R * 0.94 && ang > a4 - 12.0) {
+        c = drawWarnBand(r, ang, R, a4, a45, false, c);
+        c = drawWarnBand(r, ang, R, a45, a5, true, c);
+        float sc = R * 0.031 / 8.56;
+        c = addScaleMark(tickDistInnerRound(q, a4, R * 0.768, R * 0.875, R * 0.0155), sc, c);
+        c = addScaleMark(dotDist(q, a45, R * 0.768, R * 0.018), sc, c);
+        c = addScaleMark(tickDistInnerRound(q, a5, R * 0.768, R * 0.875, R * 0.0155), sc, c);
+    }
+
+    // 11 shift LEDs (4100..5200 rpm), controlled by discrete integer u_ledCount (0..11)
+    float ledR = R * 0.934 + 2.0;
+    float ledTh = R * 0.026;
+    if (r > ledR - ledTh - 15.0 && r < ledR + ledTh + R * 0.004 && ang > a4) {
+        float tickSideAngle = asin(clamp((R * 0.0155) / ledR, 0.0, 0.999)) / D2R;
+        float ledArcStart = rpmAngle(4100.0) - tickSideAngle;
+        float ledArcEnd = a5 + tickSideAngle;
+        float ledGapAngle = 3.0 / (ledR * D2R);
+        float ledWidth = ((ledArcEnd - ledArcStart) - ledGapAngle * 8.0) / 9.0;
+        float ledStep = ledWidth + ledGapAngle;
+        float ledExtendedEnd = ledArcEnd + ledStep * 2.0;
+        float ledMaskPad = 12.0 / (ledR * D2R);
+        if (ang >= ledArcStart - ledMaskPad && ang <= ledExtendedEnd + ledMaskPad) {
+            float ledIdx = floor(clamp((ang - ledArcStart) / ledStep, 0.0, 10.9999));
+            float ledStart = ledArcStart + ledIdx * ledStep;
+            float ledD = max(max(ledStart - ang, ang - (ledStart + ledWidth)) * D2R * ledR,
+                             max(ledR - ledTh - r, r - ledR));
+            bool ledGlowOn = ledIdx + 0.5 < u_ledCount;
+            bool ledOn = ang >= ledArcStart && ang <= ledExtendedEnd && ledGlowOn;
+            vec3 ledCol = ledIdx >= 5.5 ? vec3(1.0, 0.16, 0.10) : vec3(1.0, 0.72, 0.12);
+            if (ledGlowOn) c = over(vec4(ledCol, 0.42 * exp(-max(ledD, 0.0) / 2.6)), c);
+            c = over(vec4(ledCol, (ledOn ? 0.98 : 0.12) * cov(ledD)), c);
+        }
+    }
+
+    // Oil temp sub-dial ticks, icons & stop pin
+    vec2 oilC = center + vec2(0.0, R * 0.40);
+    vec2 oq = p - oilC;
+    if (dot(oq, oq) < (R * 0.62) * (R * 0.62)) {
+        float dOilTicks = min(
+            min(tickDist(oq, 237.0, R * 0.455, R * 0.555, R * 0.013),
+                tickDist(oq, 123.0, R * 0.455, R * 0.555, R * 0.013)),
+            tickDist(oq, 180.0, R * 0.405, R * 0.500, R * 0.013)
+        );
+        float dOilDots = min(dotDist(oq, 208.5, R * 0.425, R * 0.0185),
+                             dotDist(oq, 151.5, R * 0.425, R * 0.0185));
+        float dOilIcons = min(sdOilCan(p, oilC + vec2(-R * 0.085, R * 0.205), R * 0.17),
+                              sdThermo(p, oilC + vec2(R * 0.118, R * 0.205), R * 0.085, false));
+        float scOil = R * 0.026 / 8.56;
+        c = addScaleMark(dOilTicks, scOil, c);
+        c = addScaleMark(dOilDots, scOil, c);
+        c = addMark(dOilIcons, c);
+        vec2 pOPin = vec2(sin(244.0 * D2R), -cos(244.0 * D2R)) * (R * 0.36);
+        c = over(vec4(0.027, 0.031, 0.039, cov(length(oq - pOPin) - R * 0.020)), c);
+    }
+
+    vec2 pTPin = vec2(sin(-131.1 * D2R), -cos(-131.1 * D2R)) * (R * 0.60);
+    c = over(vec4(0.027, 0.031, 0.039, cov(length(q - pTPin) - R * 0.022)), c);
+    gl_FragColor = c;
+}
+`;
+
+// 6. Center dynamic indicator icons (180x402 at 800,108; transparent outside active bays).
+const E39INDICATORS = E39_PREC + `varying vec2 v_uv;
+uniform vec2 u_size;
+uniform float u_night;
+uniform vec4 u_ind;
+uniform float u_flash;
+` + E39_COMMON + E39_THERMO + `
+void main() {
+    vec2 gp = v_uv * u_size + vec2(800.0, 108.0);
+    vec4 c = vec4(0.0);
+    vec3 slotCol = mix(vec3(0.055, 0.059, 0.071), vec3(0.020, 0.016, 0.016), u_night);
+    float ghostA = mix(0.05, 0.02, u_night);
+
+    // Upper center slot (890, 132): shift-up chevron + M-Sport status bar
+    vec2 sp = gp - vec2(890.0, 132.0);
     if (abs(sp.x) < 34.0 && abs(sp.y) < 24.0) {
-        float dChv = min(segD(sp, vec2(-13.0, 3.0), vec2(0.0, -9.0)), segD(sp, vec2(0.0, -9.0), vec2(13.0, 3.0))) - 2.2;
+        float dChv = min(segD(sp, vec2(-13.0, 3.0), vec2(0.0, -9.0)),
+                         segD(sp, vec2(0.0, -9.0), vec2(13.0, 3.0))) - 2.2;
         float dBar = sdRoundBox(sp, vec4(-18.0, 9.0, 36.0, 5.0), 1.5);
         float shSt = u_ind.z;
         bool shOn = shSt >= 0.5 && (shSt < 1.5 || u_flash < 0.5);
@@ -1780,11 +1583,9 @@ for (int s = -1; s <= 1; s += 2) {
             c = over(vec4(shCol, 0.50 * exp(-max(dChv, 0.0) / 3.0)), c);
             c = over(vec4(shCol, cov(dChv)), c);
         } else {
-            // Inactive shift-up chevron uses the same recessed backing and inner-shadow finish as the turn arrows.
             float chvBackingD = dChv - 2.0;
             c = over(vec4(slotCol, cov(chvBackingD)), c);
-            float chvInnerShadow = 0.42 * exp(-max(-chvBackingD, 0.0) / 3.5) * cov(chvBackingD);
-            c = over(vec4(vec3(0.075, 0.078, 0.085), chvInnerShadow), c);
+            c = over(vec4(vec3(0.075, 0.078, 0.085), 0.42 * exp(-max(-chvBackingD, 0.0) / 3.5) * cov(chvBackingD)), c);
             c = over(vec4(1.0, 1.0, 1.0, ghostA * cov(dChv)), c);
         }
         if (u_ind.y >= 0.5) {
@@ -1794,12 +1595,15 @@ for (int s = -1; s <= 1; s += 2) {
         } else {
             c = over(vec4(1.0, 1.0, 1.0, ghostA * cov(dBar)), c);
         }
+        gl_FragColor = c;
+        return;
     }
-    // Lower center bay: Left Brake/G-Load icon (834, 482), Center DSC triangle (890, 482), Right Oil/Temp check icon (946, 482)
-    vec2 bp = p - vec2(834.0, 482.0);
-    if (length(bp) < 20.0) {
-        float dBC = min(abs(length(bp) - 11.5) - 1.2, abs(length(bp) - 15.0) - 1.1);
-        dBC = max(dBC, -bp.y + 9.0);
+
+    if (gp.y < 458.0) { gl_FragColor = c; return; }
+
+    // Lower center bay: Brake/G-Load (834, 482), DSC (890, 482), Oil/Temp (946, 482)
+    vec2 bp = gp - vec2(834.0, 482.0);
+    if (dot(bp, bp) < 400.0) {
         float dEx = min(segD(bp, vec2(0.0, -5.5), vec2(0.0, 1.5)) - 1.2, length(bp - vec2(0.0, 5.2)) - 1.3);
         float dBrk = min(abs(length(bp) - 11.5) - 1.2, dEx);
         if (u_ind.w >= 1.5) {
@@ -1810,10 +1614,12 @@ for (int s = -1; s <= 1; s += 2) {
             c = over(vec4(1.0, 1.0, 1.0, ghostA * cov(dBrk)), c);
         }
     }
-    vec2 dp = p - vec2(890.0, 482.0);
-    if (length(dp) < 22.0) {
+    vec2 dp = gp - vec2(890.0, 482.0);
+    if (dot(dp, dp) < 484.0) {
         float dC = abs(length(dp) - 16.5) - 1.3;
-        float dT = min(min(segD(dp, vec2(0.0, -10.0), vec2(10.0, 7.0)), segD(dp, vec2(10.0, 7.0), vec2(-10.0, 7.0))), segD(dp, vec2(-10.0, 7.0), vec2(0.0, -10.0))) - 1.3;
+        float dT = min(min(segD(dp, vec2(0.0, -10.0), vec2(10.0, 7.0)),
+                           segD(dp, vec2(10.0, 7.0), vec2(-10.0, 7.0))),
+                       segD(dp, vec2(-10.0, 7.0), vec2(0.0, -10.0))) - 1.3;
         float dEx = min(segD(dp, vec2(0.0, -4.0), vec2(0.0, 1.5)) - 1.1, length(dp - vec2(0.0, 4.5)) - 1.1);
         float dDsc = min(dC, min(dT, dEx));
         if (u_ind.x >= 0.5) {
@@ -1824,9 +1630,9 @@ for (int s = -1; s <= 1; s += 2) {
             c = over(vec4(1.0, 1.0, 1.0, ghostA * cov(dDsc)), c);
         }
     }
-    vec2 tp = p - vec2(946.0, 482.0);
-    if (length(tp) < 20.0) {
-        float dTh = sdThermo(p, vec2(946.0, 482.0), 16.0, true);
+    vec2 tp = gp - vec2(946.0, 482.0);
+    if (dot(tp, tp) < 400.0) {
+        float dTh = sdThermo(gp, vec2(946.0, 482.0), 16.0, true);
         if (u_ind.w >= 0.5 && u_ind.w < 1.5) {
             vec3 tCol = vec3(1.0, 0.62, 0.14);
             c = over(vec4(tCol, 0.44 * exp(-max(dTh, 0.0) / 2.5)), c);
@@ -1835,63 +1641,79 @@ for (int s = -1; s <= 1; s += 2) {
             c = over(vec4(1.0, 1.0, 1.0, ghostA * cov(dTh)), c);
         }
     }
+    gl_FragColor = c;
+}
+`;
 
-    // Circular reset pads: use the same flat recessed surface as the lower DSC display bay.
-    #ifdef E39_MASK_LOOP_904
-for (int bi = 0; bi < 2; bi++) {
-        vec2 bc = vec2(bi == 0 ? 392.0 : 1388.0, 486.0);
-        float dReset = length(p - bc) - 21.0;
-        c = over(vec4(slotCol, cov(dReset)), c);
+// 7. Bottom display strip: 4 squircle LCD windows, analytical 7-bar Service Interval, cell backdrops & gear highlight (1314x110 at 326,536; y <= 646).
+const E39STRIP = E39_PREC + `varying vec2 v_uv;
+uniform vec2 u_size;
+uniform float u_night;
+uniform vec2 u_svc;
+uniform vec2 u_sel;
+` + E39_COMMON + `
+float sdSquircleBox(vec2 p, vec4 b, float r) {
+    vec2 hs = b.zw * 0.5;
+    vec2 q = abs(p - (b.xy + hs)) - (hs - vec2(r));
+    vec2 outside = max(q, 0.0);
+    vec2 o2 = outside * outside;
+    float s4 = o2.x * o2.x + o2.y * o2.y;
+    float corner = s4 > 0.0 ? sqrt(sqrt(s4)) : 0.0;
+    return corner + min(max(q.x, q.y), 0.0) - r;
+}
+vec4 drawWin(vec2 p, vec4 rect, vec4 c) {
+    if (p.x < rect.x - 14.0 || p.x > rect.x + rect.z + 14.0) return c;
+    float d = sdSquircleBox(p, rect, 15.0);
+    if (u_night > 0.5 && d < 28.0) {
+        float glowA = exp(-max(d, 0.0) / 14.0) * (1.0 - smoothstep(0.0, 28.0, d)) * 0.055;
+        c = over(vec4(1.0, 0.34, 0.16, glowA), c);
     }
-#endif // E39_MASK_LOOP_904
-    // 2. Display Strip Windows (y: 548..634, well above BELT y=663)
-    vec4 wSvc  = vec4(338.0, 548.0, 226.0, 86.0);
-    vec4 wLcd  = vec4(574.0, 548.0, 626.0, 86.0);
-    vec4 wGear = vec4(1210.0, 548.0, 168.0, 86.0);
-    vec4 wLamp = vec4(1388.0, 548.0, 240.0, 86.0);
-    c = drawWin(p, wSvc,  false, c);
-    c = drawWin(p, wLcd,  false, c);
-    c = drawWin(p, wGear, false, c);
-    c = drawWin(p, wLamp, false, c);
+    if (d > 2.0) return c;
+    vec3 bg = mix(vec3(0.039, 0.031, 0.031), vec3(0.031, 0.016, 0.012), u_night);
+    float cv = cov(d);
+    c = over(vec4(bg, cv), c);
+    if (u_night > 0.5) c = over(vec4(1.0, 0.29, 0.12, 0.0225 * cv), c);
+    c = over(vec4(1.0, 1.0, 1.0, mix(0.05, 0.018, u_night) * cov(abs(d) - 0.6)), c);
+    return c;
+}
 
-    // Service interval window details (5 green bars with top brackets + yellow due bar + red overdue bar + clock box + OILSERVICE / INSPECTION cell boxes)
-    if (p.x >= 344.0 && p.x <= 558.0 && p.y >= 552.0 && p.y <= 630.0) {
+void main() {
+    vec2 gp = v_uv * u_size + vec2(326.0, 536.0);
+    vec4 c = vec4(0.0);
+    c = drawWin(gp, vec4(338.0, 548.0, 226.0, 86.0), c);
+    c = drawWin(gp, vec4(574.0, 548.0, 626.0, 86.0), c);
+    c = drawWin(gp, vec4(1210.0, 548.0, 168.0, 86.0), c);
+    c = drawWin(gp, vec4(1388.0, 548.0, 240.0, 86.0), c);
+
+    // Service interval window (analytical 7-segment bar, 0 loops)
+    if (gp.x >= 344.0 && gp.x <= 558.0 && gp.y >= 552.0 && gp.y <= 630.0) {
         float greenBars = floor(u_svc.x + 0.5);
-        float dueState = floor(u_svc.y + 0.5); // 0: ok, 1: due soon (yellow), 2: overdue (yellow + red + clock)
-        vec3 ambLine = vec3(1.0, 0.58, 0.25);
+        float dueState = floor(u_svc.y + 0.5);
         vec3 cellBg = vec3(0.88, 0.24, 0.14);
         float cellAl = dueState >= 0.5 ? mix(0.28, 0.34, u_night) : mix(0.08, 0.14, u_night);
-
-        // Faint warm reddish-orange LCD cell backdrops (top 5-bar strip, left clock square, top OILSERVICE bar, bottom INSPECTION bar)
         float dBgCells = min(
-            min(sdRoundBox(p, vec4(351.0, 556.0, 112.0, 13.0), 0.5),
-                sdRoundBox(p, vec4(351.0, 579.0, 34.0, 46.0), 0.5)),
-            min(sdRoundBox(p, vec4(389.0, 579.0, 164.0, 21.0), 0.5),
-                sdRoundBox(p, vec4(389.0, 604.0, 164.0, 21.0), 0.5))
+            min(sdRoundBox(gp, vec4(351.0, 556.0, 112.0, 13.0), 0.5),
+                sdRoundBox(gp, vec4(351.0, 579.0, 34.0, 46.0), 0.5)),
+            min(sdRoundBox(gp, vec4(389.0, 579.0, 164.0, 21.0), 0.5),
+                sdRoundBox(gp, vec4(389.0, 604.0, 164.0, 21.0), 0.5))
         );
         c = over(vec4(cellBg, cellAl * cov(dBgCells)), c);
 
-        #ifdef E39_MASK_LOOP_936
-for (int si = 0; si < 7; si++) {
-            float sx = 352.0 + float(si) * 23.5;
-            float dB = sdRoundBox(p, vec4(sx, 557.0, 17.5, 11.5), 0.8);
-            if (si < 5) {
-                // Top amber bracket line above each of the 5 green bar slots (with left vertical tick on slot 0, as in the real E39 LCD!)
-                float dTop = segD(p, vec2(sx, 554.5), vec2(sx + 17.5, 554.5)) - 0.95;
-                if (si == 0) {
-                    dTop = min(dTop, segD(p, vec2(sx, 554.5), vec2(sx, 568.5)) - 0.95);
-                }
-                c = over(vec4(ambLine, 0.85 * cov(dTop)), c);
-
-                bool gLit = float(si) < greenBars - 0.1;
-                if (gLit) {
+        if (gp.y <= 576.0 && gp.x >= 347.0 && gp.x <= 518.0) {
+            float si = clamp(floor((gp.x - 349.0) / 23.5), 0.0, 6.0);
+            float sx = 352.0 + si * 23.5;
+            float dB = sdRoundBox(gp, vec4(sx, 557.0, 17.5, 11.5), 0.8);
+            if (si < 4.5) {
+                float dTop = segD(gp, vec2(sx, 554.5), vec2(sx + 17.5, 554.5)) - 0.95;
+                if (si < 0.5) dTop = min(dTop, segD(gp, vec2(sx, 554.5), vec2(sx, 568.5)) - 0.95);
+                c = over(vec4(1.0, 0.58, 0.25, 0.85 * cov(dTop)), c);
+                if (si < greenBars - 0.1) {
                     vec3 gCol = vec3(0.498, 0.878, 0.290);
                     c = over(vec4(gCol, 0.38 * exp(-max(dB, 0.0) / 2.2)), c);
                     c = over(vec4(gCol, cov(dB)), c);
                 }
-            } else if (si == 5) {
-                // Top yellow frame line always visible; full glowing yellow LED block lights up when service is due (dueState >= 1)
-                float dY = segD(p, vec2(sx, 554.5), vec2(sx + 18.0, 554.5)) - 1.0;
+            } else if (si < 5.5) {
+                float dY = segD(gp, vec2(sx, 554.5), vec2(sx + 18.0, 554.5)) - 1.0;
                 c = over(vec4(1.0, 0.824, 0.118, 0.88 * cov(dY)), c);
                 if (dueState >= 0.5) {
                     vec3 yCol = vec3(1.0, 0.86, 0.28);
@@ -1901,9 +1723,8 @@ for (int si = 0; si < 7; si++) {
                     c = over(vec4(0.24, 0.18, 0.05, 0.45 * cov(dB)), c);
                 }
             } else {
-                // Top/right corner bracket always visible; full glowing red-orange LED block lights up when overdue (dueState >= 2)
-                float dP = min(segD(p, vec2(sx - 1.5, 554.5), vec2(sx + 17.5, 554.5)),
-                               segD(p, vec2(sx + 17.5, 554.5), vec2(sx + 17.5, 568.5))) - 1.0;
+                float dP = min(segD(gp, vec2(sx - 1.5, 554.5), vec2(sx + 17.5, 554.5)),
+                               segD(gp, vec2(sx + 17.5, 554.5), vec2(sx + 17.5, 568.5))) - 1.0;
                 c = over(vec4(1.0, 0.353, 0.627, 0.90 * cov(dP)), c);
                 if (dueState >= 1.5) {
                     vec3 rCol = vec3(1.0, 0.38, 0.28);
@@ -1914,212 +1735,108 @@ for (int si = 0; si < 7; si++) {
                 }
             }
         }
-#endif // E39_MASK_LOOP_936
-        // Clock box & clock icon (unlit ghost amber normally; bright glowing amber when service/inspection is due!)
         bool clkLit = dueState >= 0.5;
         vec3 gAmb = clkLit ? vec3(1.0, 0.58, 0.26) : vec3(1.0, 0.33, 0.14);
         float gAl = clkLit ? 0.95 : mix(0.16, 0.22, u_night);
-        float dBox = abs(sdRoundBox(p, vec4(351.0, 579.0, 34.0, 46.0), 0.5)) - (clkLit ? 1.15 : 0.9);
-        vec2 clk = p - vec2(368.0, 602.0);
-        float dClk = min(abs(length(clk) - 10.0) - (clkLit ? 1.15 : 0.9),
-                         min(segD(clk, vec2(0.0, -6.5), vec2(0.0, 0.0)), segD(clk, vec2(0.0, 0.0), vec2(5.5, 0.0))) - (clkLit ? 1.15 : 0.9));
+        float lw = clkLit ? 1.15 : 0.9;
+        float dBox = abs(sdRoundBox(gp, vec4(351.0, 579.0, 34.0, 46.0), 0.5)) - lw;
+        vec2 clk = gp - vec2(368.0, 602.0);
+        float dClk = min(abs(length(clk) - 10.0) - lw,
+                         min(segD(clk, vec2(0.0, -6.5), vec2(0.0, 0.0)), segD(clk, vec2(0.0, 0.0), vec2(5.5, 0.0))) - lw);
         float dSym = min(dBox, dClk);
-        if (clkLit && dSym < 4.5) {
-            c = over(vec4(1.0, 0.38, 0.10, 0.42 * exp(-max(dSym, 0.0) / 2.4)), c);
-        }
+        if (clkLit && dSym < 4.5) c = over(vec4(1.0, 0.38, 0.10, 0.42 * exp(-max(dSym, 0.0) / 2.4)), c);
         c = over(vec4(gAmb, gAl * cov(dSym)), c);
-    }
-
-    // Main LCD window subtle orange cell backdrop boxes (odo, km+trip, outside temp, 20-char bottom message)
-    if (p.x >= 580.0 && p.x <= 1196.0 && p.y >= 550.0 && p.y <= 632.0) {
-        vec3 cellCol = vec3(1.0, 0.25, 0.10);
-        float cellA = mix(0.045, 0.15, u_night);
+    } else if (gp.x >= 580.0 && gp.x <= 1196.0 && gp.y >= 550.0 && gp.y <= 632.0) {
         float dCells = min(
-            min(sdRoundBox(p, vec4(602.0, 553.0, 108.0, 28.0), 1.0),
-                sdRoundBox(p, vec4(808.0, 553.0, 130.0, 28.0), 1.0)),
-            min(sdRoundBox(p, vec4(1042.0, 553.0, 126.0, 28.0), 1.0),
-                sdRoundBox(p, vec4(662.0, 591.0, 450.0, 38.0), 1.0))
+            min(sdRoundBox(gp, vec4(602.0, 553.0, 108.0, 28.0), 1.0),
+                sdRoundBox(gp, vec4(808.0, 553.0, 130.0, 28.0), 1.0)),
+            min(sdRoundBox(gp, vec4(1042.0, 553.0, 126.0, 28.0), 1.0),
+                sdRoundBox(gp, vec4(662.0, 591.0, 450.0, 38.0), 1.0))
         );
-        c = over(vec4(cellCol, cellA * cov(dCells)), c);
-    }
-
-    // Gear window active selector & gear orange glowing highlight boxes
-    // Top row 'PRND SM' at x = 1234, y = 556, char pitch = 17 px (indices 0..6)
-    // Bottom row '654321' at x = 1242, y = 596, char pitch = 17 px (gear 6->0, 5->1, ..., 1->5)
-    if (p.x >= 1214.0 && p.x <= 1374.0 && p.y >= 550.0 && p.y <= 632.0) {
+        c = over(vec4(1.0, 0.25, 0.10, mix(0.045, 0.15, u_night) * cov(dCells)), c);
+    } else if (gp.x >= 1214.0 && gp.x <= 1374.0 && gp.y >= 550.0 && gp.y <= 632.0) {
         vec3 onCol = mix(vec3(1.0, 0.455, 0.282), vec3(1.0, 0.604, 0.353), u_night);
         float stg = floor(u_sel.x + 0.5);
         if (stg >= 0.0 && stg <= 6.0 && abs(stg - 4.0) > 0.2) {
-            float bx = 1234.0 + stg * 17.0 - 2.0;
-            float dSel = sdRoundBox(p, vec4(bx, 555.0, 18.0, 26.0), 2.0);
+            float dSel = sdRoundBox(gp, vec4(1232.0 + stg * 17.0, 555.0, 18.0, 26.0), 2.0);
             c = over(vec4(onCol, 0.45 * exp(-max(dSel, 0.0) / 3.2)), c);
             c = over(vec4(onCol, cov(dSel)), c);
         }
         float gr = floor(u_sel.y + 0.5);
         if (gr >= 1.0 && gr <= 8.0) {
-            float gx = 1226.0 + (gr - 1.0) * 17.0 - 2.0;
-            float dGr = sdRoundBox(p, vec4(gx, 595.0, 18.0, 26.0), 2.0);
+            float dGr = sdRoundBox(gp, vec4(1224.0 + (gr - 1.0) * 17.0, 595.0, 18.0, 26.0), 2.0);
             c = over(vec4(onCol, 0.45 * exp(-max(dGr, 0.0) / 3.2)), c);
             c = over(vec4(onCol, cov(dGr)), c);
         }
-    }
-
-    // 4th bottom-right M-Telemetry / TPMS LCD window cell backdrops (x: 1388..1628, y: 548..634)
-    if (p.x >= 1392.0 && p.x <= 1624.0 && p.y >= 550.0 && p.y <= 632.0) {
-        vec3 cellCol = vec3(1.0, 0.25, 0.10);
-        float cellA = mix(0.055, 0.16, u_night);
+    } else if (gp.x >= 1392.0 && gp.x <= 1624.0 && gp.y >= 550.0 && gp.y <= 632.0) {
         float dTCells = min(
-            sdRoundBox(p, vec4(1396.0, 554.0, 224.0, 27.0), 1.0),
-            sdRoundBox(p, vec4(1396.0, 592.0, 224.0, 34.0), 1.0)
+            sdRoundBox(gp, vec4(1396.0, 554.0, 224.0, 27.0), 1.0),
+            sdRoundBox(gp, vec4(1396.0, 592.0, 224.0, 34.0), 1.0)
         );
-        c = over(vec4(cellCol, cellA * cov(dTCells)), c);
+        c = over(vec4(1.0, 0.25, 0.10, mix(0.055, 0.16, u_night) * cov(dTCells)), c);
     }
-
-    // 3. Four E39 M5 Analog Dials (100% clear of BMW's BLACK_BOX at x:1406..1597, y:342..419)
-    c = sideDial(p, vec2(245.0, 398.0), 118.0, u_fuel, false, c);
-    c = sideDial(p, vec2(1735.0, 398.0), 118.0, u_coolant, true, c);
-    c = mainDial(p, vec2(625.0, 295.0), 214.0, u_speed, false, 0.0, c);
-    c = mainDial(p, vec2(1155.0, 295.0), 214.0, u_rpm, true, u_oil, c);
-
-    // 4. Subtle cover glass diagonal reflection
-    float gLine = (p.x - 250.0) * 0.65 + (p.y - 80.0);
-    if (gLine > 0.0 && gLine < 420.0 && dPan < 0.0) {
-        float gAl = sin(gLine / 420.0 * PI) * mix(0.032, 0.010, u_night);
-        c = over(vec4(mix(vec3(0.78, 0.84, 1.0), vec3(1.0, 0.78, 0.62), u_night), gAl), c);
-    }
-
     gl_FragColor = c;
 }
 `;
 
-// E39NEEDLES: Overlay effect layer (z: 10, class: 'overlay') rendering all 5 E39 M5 needles,
-// drop shadows, and 3D center hub caps ON TOP OF the dial numbers and labels (z: 5).
-const E39NEEDLES = `
-precision highp float;
-varying vec2 v_uv;
-uniform vec2 u_size;
-uniform float u_speed;
-uniform float u_rpm;
-uniform float u_fuel;
-uniform float u_oil;
-uniform float u_coolant;
-uniform float u_night;
-
-const float PI = 3.14159265359;
-const float D2R = 3.14159265359 / 180.0;
-
-// Keep this mapping local: E39NEEDLES is compiled as an independent GLSL program.
-float rpmAngle(float rpm) {
-    // Keep the visible 0-5000 scale unchanged; allow the needle to travel further up to 6000 rpm.
-    return -124.6 + (clamp(rpm, 0.0, 6000.0) / 5000.0) * 246.0;
-}
-
-
-float cov(float d) { return clamp(0.5 - d, 0.0, 1.0); }
-float hubHash12(vec2 p) {
-    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-    p3 += dot(p3, p3.yzx + 33.33);
-    return fract((p3.x + p3.y) * p3.z);
-}
-vec4 over(vec4 top, vec4 under) {
-    float a = top.a + under.a * (1.0 - top.a);
-    if (a <= 0.0) return vec4(0.0);
-    return vec4((top.rgb * top.a + under.rgb * under.a * (1.0 - top.a)) / a, a);
-}
-
+// Shared compact hub & needle helper for the 3 dial-bounded needle shaders (0 loops, 0 pow).
+const E39_NEEDLE_CORE = E39_COMMON + E39_HASH + `
 vec4 drawHub(vec2 q, float capR, vec4 c) {
-    // Black cylindrical needle boss: cast shadow, visible lower side wall, bevel and inset end face.
     float r = length(q);
     if (r > capR + 7.0) return c;
-
-    // Soft contact shadow behind the boss.
     float shadowD = length(q - vec2(0.0, 3.8)) - capR;
     c = over(vec4(0.0, 0.0, 0.0, 0.48 * exp(-max(shadowD, 0.0) / 3.2)), c);
-
-    // Cylindrical side wall. The offset circle leaves a narrow crescent visible below the face.
-    float sideR = capR * 0.985;
-    float sideD = length(q - vec2(0.0, 3.2)) - sideR;
+    float sideD = length(q - vec2(0.0, 3.2)) - capR * 0.985;
     float sideA = cov(sideD);
     if (sideA > 0.0) {
         float sideLight = clamp((q.y / max(capR, 1.0) + 0.25) * 0.5, 0.0, 1.0);
-        vec3 sideCol = mix(vec3(0.006, 0.007, 0.009), vec3(0.035, 0.038, 0.043), sideLight);
-        c = over(vec4(sideCol, sideA), c);
-        float lowerEdge = cov(abs(sideD + 1.0) - 0.65);
-        c = over(vec4(vec3(0.10, 0.11, 0.12), lowerEdge * 0.16), c);
+        c = over(vec4(mix(vec3(0.006, 0.007, 0.009), vec3(0.035, 0.038, 0.043), sideLight), sideA), c);
+        c = over(vec4(vec3(0.10, 0.11, 0.12), cov(abs(sideD + 1.0) - 0.65) * 0.16), c);
     }
-
-    // Narrow machined bevel around the flat black end face.
     float faceR = capR * 0.91;
-    float bevelD = r - capR;
-    float bevelA = cov(abs(bevelD + capR * 0.045) - max(0.65, capR * 0.035));
-    // Bias the bevel reflection diagonally so its falloff runs toward the lower-right.
-    // Stronger upper-left highlight makes the bevel's shading fall visibly toward the lower-right.
+    float bevelA = cov(abs((r - capR) + capR * 0.045) - max(0.65, capR * 0.035));
     float bevelLight = clamp(0.5 - q.x / max(capR, 1.0) * 0.62 - q.y / max(capR, 1.0) * 0.50, 0.0, 1.0);
-    vec3 bevelCol = mix(vec3(0.018, 0.020, 0.024), vec3(0.105, 0.112, 0.122), bevelLight);
-    c = over(vec4(bevelCol, bevelA * 0.82), c);
-
-    // Matte near-black top surface; restrained directional reflection, not a glossy plastic gradient.
+    c = over(vec4(mix(vec3(0.018, 0.020, 0.024), vec3(0.105, 0.112, 0.122), bevelLight), bevelA * 0.82), c);
     float faceA = cov(r - faceR);
     if (faceA > 0.0) {
-        // Keep the hub shading vertical; remove the horizontal component that made it read as down-right.
         float light = clamp(0.5 - q.y / max(capR, 1.0) * 0.28, 0.0, 1.0);
-        // Lift the end face into visible graphite; keep the cylindrical boss distinctly darker than the dial.
         vec3 faceCol = mix(vec3(0.068, 0.074, 0.082), vec3(0.126, 0.135, 0.147), light);
-        // Softer, finer matte grain: retain visible surface texture without a coarse speckled look.
-        float grain = (hubHash12(floor(q * 0.72)) - 0.5) * mix(0.038, 0.018, u_night);
-        faceCol = clamp(faceCol + vec3(grain), 0.0, 1.0);
-        c = over(vec4(faceCol, faceA), c);
-        // Very fine upper-left edge reflection to separate the black face from the dial.
+        float grain = (hash12(floor(q * 0.72)) - 0.5) * mix(0.038, 0.018, u_night);
+        c = over(vec4(clamp(faceCol + vec3(grain), 0.0, 1.0), faceA), c);
         float rimA = cov(abs(r - (faceR - 0.45)) - 0.55) * 0.12;
-        vec3 rimCol = mix(vec3(0.32, 0.34, 0.37), vec3(0.62, 0.64, 0.67), 1.0 - u_night);
-        c = over(vec4(rimCol, rimA), c);
+        c = over(vec4(mix(vec3(0.32, 0.34, 0.37), vec3(0.62, 0.64, 0.67), 1.0 - u_night), rimA), c);
     }
     return c;
 }
-
-vec4 drawE39Needle(vec2 q, float deg, float len, float tail, float w0, float w1, float stem, float softGlow, vec4 c) {
+vec4 drawE39Needle(vec2 q, float deg, float len, float tail, float w0, float w1, float stem, vec4 c) {
     float rad = deg * D2R;
     vec2 dir = vec2(sin(rad), -cos(rad));
     vec2 nrm = vec2(-dir.y, dir.x);
-
-    // 1. Cast shadow onto dial face, masked out over the central hub.
     vec2 qs = q - vec2(2.5, 5.0);
     float alS = dot(qs, dir), sdS = abs(dot(qs, nrm));
     if (alS >= -tail - 4.0 && alS <= len + 4.0) {
         float ts = clamp((alS + tail) / (len + tail), 0.0, 1.0);
-        float hws = mix(w0, w1, ts) * 0.5;
-        float ds = max(sdS - hws, max(-alS - tail, alS - len));
-        float hubShadowMask = smoothstep(w0 * 3.15, w0 * 3.85, length(q));
-        float shadowA = 0.42 * exp(-max(ds, 0.0) / 2.5) * hubShadowMask;
-        c = over(vec4(0.0, 0.0, 0.0, shadowA), c);
+        float ds = max(sdS - mix(w0, w1, ts) * 0.5, max(-alS - tail, alS - len));
+        float hubMask = smoothstep(w0 * 3.15, w0 * 3.85, length(q));
+        c = over(vec4(0.0, 0.0, 0.0, 0.42 * exp(-max(ds, 0.0) / 2.5) * hubMask), c);
     }
-
-    // 2. Needle body
     float al = dot(q, dir), sgnSd = dot(q, nrm), sd = abs(sgnSd);
     if (al >= -tail - 16.0 && al <= len + 16.0) {
         float t = clamp((al + tail) / (len + tail), 0.0, 1.0);
         float hw = mix(w0, w1, t) * 0.5;
         float d = max(sd - hw, max(-al - tail, al - len));
         float effectScale = max(w0, 1.0) / 8.56;
-        if (u_night > 0.5 && (softGlow > 0.5 || d < 6.0) && (stem <= 0.0 || al >= stem)) {
+        if (u_night > 0.5 && (stem <= 0.0 || al >= stem)) {
             float glowAlong = clamp(al, -tail, len);
-            float glowT = clamp((glowAlong + tail) / (len + tail), 0.0, 1.0);
-            float glowHalfWidth = mix(w0, w1, glowT) * 0.5;
-            float glowD = length(vec2(max(sd - glowHalfWidth, 0.0), al - glowAlong));
-            float glowA = softGlow > 0.5
-                ? 0.42 * exp(-glowD / (4.8 * effectScale)) * (1.0 - smoothstep(8.0 * effectScale, 14.0 * effectScale, glowD))
-                : 0.42 * exp(-max(d, 0.0) / 3.2);
+            float glowHw = mix(w0, w1, clamp((glowAlong + tail) / (len + tail), 0.0, 1.0)) * 0.5;
+            float glowD = length(vec2(max(sd - glowHw, 0.0), al - glowAlong));
+            float glowA = 0.42 * exp(-glowD / (4.8 * effectScale))
+                        * (1.0 - smoothstep(8.0 * effectScale, 14.0 * effectScale, glowD));
             c = over(vec4(1.0, 0.478, 0.094, glowA), c);
         }
-        // Fine contrasting outline, enabled for needles with softGlow.
-        if (softGlow > 0.5) {
-            // On the oil needle, outline only the illuminated blade beyond the grey base.
-            float outlineD = stem > 0.0 ? max(sd - hw, max(stem - al, al - len)) : d;
-            // Broader, lower-opacity outline reduces visible pixel stepping during rotation.
-            float outlineA = (1.0 - smoothstep(0.0, 3.0 * effectScale, outlineD)) * step(0.0, outlineD) * 0.62;
-            vec3 outlineCol = mix(vec3(0.24, 0.075, 0.035), vec3(0.30, 0.105, 0.045), u_night);
-            c = over(vec4(outlineCol, outlineA), c);
-        }
+        float outlineD = stem > 0.0 ? max(sd - hw, max(stem - al, al - len)) : d;
+        float outlineA = (1.0 - smoothstep(0.0, 3.0 * effectScale, outlineD)) * step(0.0, outlineD) * 0.62;
+        c = over(vec4(mix(vec3(0.24, 0.075, 0.035), vec3(0.30, 0.105, 0.045), u_night), outlineA), c);
         if (d < 1.0) {
             vec3 c0 = mix(vec3(1.0, 0.541, 0.259), vec3(1.0, 0.886, 0.659), u_night);
             vec3 c1 = mix(vec3(1.0, 0.478, 0.235), vec3(1.0, 0.816, 0.541), u_night);
@@ -2130,97 +1847,118 @@ vec4 drawE39Needle(vec2 q, float deg, float len, float tail, float w0, float w1,
             float edgeDark = max(clamp((0.25 - u) / 0.25, 0.0, 1.0), clamp((u - 0.70) / 0.30, 0.0, 1.0)) * 0.28;
             nCol = mix(nCol + vec3(spec), vec3(0.0), edgeDark);
             if (stem > 0.0 && al <= stem) {
-                // Oil-needle base: same matte graphite tone and fine grain as the hub face.
                 float stemLight = clamp(0.5 - q.y / max(stem, 1.0) * 0.28, 0.0, 1.0);
                 vec3 stemCol = mix(vec3(0.068, 0.074, 0.082), vec3(0.126, 0.135, 0.147), stemLight);
-                float stemGrain = (hubHash12(floor(q * 0.72)) - 0.5) * mix(0.038, 0.018, u_night);
-                stemCol = clamp(stemCol + vec3(stemGrain), 0.0, 1.0);
-                nCol = mix(nCol, stemCol, cov(al - stem));
+                float stemGrain = (hash12(floor(q * 0.72)) - 0.5) * mix(0.038, 0.018, u_night);
+                nCol = mix(nCol, clamp(stemCol + vec3(stemGrain), 0.0, 1.0), cov(al - stem));
             }
             c = over(vec4(nCol, cov(d)), c);
         }
     }
     return c;
 }
+`;
 
+// 8. Speedometer needle + hub + stop pin (400x400 at 425,95).
+const E39NEEDLE_SPEED = E39_PREC + `varying vec2 v_uv;
+uniform vec2 u_size;
+uniform float u_night;
+uniform float u_val;
+` + E39_NEEDLE_CORE + `
 void main() {
-    vec2 p = v_uv * u_size;
-    vec4 c = vec4(0.0);
-
-    // 1. Left Fuel Dial Needle (center 245, 398, R = 118, lowered pivot y + 0.44 R)
-    vec2 fC = vec2(245.0, 398.0);
-    float fR = 118.0;
-    if (dot(p - fC, p - fC) <= (fR * 0.913 + 0.5) * (fR * 0.913 + 0.5)) {
-        vec2 fpq = p - (fC + vec2(0.0, fR * 0.44));
-        c = drawHub(fpq, fR * 0.235, c);
-        float fAng = -54.0 + clamp(u_fuel, 0.0, 1.0) * 108.0;
-        c = drawE39Needle(fpq, fAng, fR * 0.90, fR * 0.20, fR * 0.068, fR * 0.040, 0.0, 1.0, c);
-    }
-
-    // 2. Right Coolant Dial Needle (center 1735, 398, R = 118, lowered pivot y + 0.44 R)
-    vec2 cC = vec2(1735.0, 398.0);
-    if (dot(p - cC, p - cC) <= (fR * 0.913 + 0.5) * (fR * 0.913 + 0.5)) {
-        vec2 cpq = p - (cC + vec2(0.0, fR * 0.44));
-        c = drawHub(cpq, fR * 0.235, c);
-        float cAng = -54.0 + clamp(u_coolant, 0.0, 1.0) * 108.0;
-        c = drawE39Needle(cpq, cAng, fR * 0.90, fR * 0.20, fR * 0.068, fR * 0.040, 0.0, 1.0, c);
-    }
-
-    // 3. Main Speedometer Needle (center 625, 295, R = 214)
-    vec2 sC = vec2(625.0, 295.0);
+    vec2 sq = v_uv * u_size - vec2(200.0, 200.0);
     float mR = 214.0;
-    vec2 sq = p - sC;
-    if (dot(sq, sq) <= (mR * 0.92) * (mR * 0.92)) {
-        c = drawHub(sq, mR * 0.162, c);
-        float spdKmh = clamp(u_speed, 0.0, 1.0) * 240.0;
-        float sAng = -128.0 + spdKmh * (261.0 / 240.0);
-        c = drawE39Needle(sq, sAng, mR * 0.865, mR * 0.205, mR * 0.04, mR * 0.021, 0.0, 1.0, c);
-        // Stop-pin shadow: same offset, exponential spread and intensity as the speed-needle shadow.
-        float aPin = -131.0 * D2R;
-        vec2 pPin = vec2(sin(aPin), -cos(aPin)) * (mR * 0.62);
-        // Capsule shadow projected along the down-right offset; constant width with semicircular ends.
-        vec2 pinShadowV = vec2(2.5, 5.0);
-        vec2 pinShadowQ = sq - pPin - pinShadowV * 0.5;
-        float pinShadowT = clamp(dot(pinShadowQ, pinShadowV) / dot(pinShadowV, pinShadowV) + 0.5, 0.0, 1.0);
-        float pinShadowD = length(pinShadowQ - pinShadowV * (pinShadowT - 0.5)) - mR * 0.018;
-        float pinShadowFade = mix(1.4, 1.0, smoothstep(0.0, 1.0, pinShadowT));
-        float pinShadowA = 0.38 * pinShadowFade * exp(-max(pinShadowD, 0.0) / 2.5);
-        c = over(vec4(0.0, 0.0, 0.0, pinShadowA), c);
-        // Stop pin: same matte graphite finish and fine grain as the center hub.
-        vec2 pinQ = sq - pPin;
-        float pinR = length(pinQ);
-        float pinD = pinR - mR * 0.022;
+    if (dot(sq, sq) > (mR * 0.92) * (mR * 0.92)) { gl_FragColor = vec4(0.0); return; }
+    vec4 c = drawHub(sq, mR * 0.162, vec4(0.0));
+    float sAng = -128.0 + clamp(u_val, 0.0, 1.0) * 261.0;
+    c = drawE39Needle(sq, sAng, mR * 0.865, mR * 0.205, mR * 0.04, mR * 0.021, 0.0, c);
+    vec2 pPin = vec2(sin(-131.0 * D2R), -cos(-131.0 * D2R)) * (mR * 0.62);
+    vec2 pinShadowV = vec2(2.5, 5.0);
+    vec2 pinShadowQ = sq - pPin - pinShadowV * 0.5;
+    float pinShadowT = clamp(dot(pinShadowQ, pinShadowV) / dot(pinShadowV, pinShadowV) + 0.5, 0.0, 1.0);
+    float pinShadowD = length(pinShadowQ - pinShadowV * (pinShadowT - 0.5)) - mR * 0.018;
+    float pinShadowA = 0.38 * mix(1.4, 1.0, smoothstep(0.0, 1.0, pinShadowT)) * exp(-max(pinShadowD, 0.0) / 2.5);
+    c = over(vec4(0.0, 0.0, 0.0, pinShadowA), c);
+    vec2 pinQ = sq - pPin;
+    float pinD = length(pinQ) - mR * 0.022;
+    if (pinD < 2.0) {
         float pinLight = clamp(0.5 - pinQ.y / max(mR * 0.022, 1.0) * 0.28, 0.0, 1.0);
         vec3 pinCol = mix(vec3(0.068, 0.074, 0.082), vec3(0.126, 0.135, 0.147), pinLight);
-        float pinGrain = (hubHash12(floor(pinQ * 1.65)) - 0.5) * mix(0.070, 0.042, u_night);
-        pinCol = clamp(pinCol + vec3(pinGrain), 0.0, 1.0);
-        c = over(vec4(pinCol, cov(pinD)), c);
+        float pinGrain = (hash12(floor(pinQ * 1.65)) - 0.5) * mix(0.070, 0.042, u_night);
+        c = over(vec4(clamp(pinCol + vec3(pinGrain), 0.0, 1.0), cov(pinD)), c);
         float pinInnerShadow = 0.95 * (1.0 - smoothstep(0.0, 1.5, -pinD)) * step(pinD, 0.0) * cov(pinD);
         c = over(vec4(vec3(0.105, 0.109, 0.118), pinInnerShadow), c);
     }
-
-    // 4. Main Tachometer + Oil Temp Sub-Dial Needles (center 1155, 295, R = 214)
-    vec2 tC = vec2(1155.0, 295.0);
-    vec2 tq = p - tC;
-    if (dot(tq, tq) <= (mR * 0.92) * (mR * 0.92)) {
-        vec2 oq = p - (tC + vec2(0.0, mR * 0.40));
-        c = drawHub(tq, mR * 0.162, c);
-        c = drawHub(oq, mR * 0.122, c);
-        float oilAng = 237.0 - clamp(u_oil, 0.0, 1.0) * 114.0;
-        c = drawE39Needle(oq, oilAng, mR * 0.555, -mR * 0.105, mR * 0.034, mR * 0.020, mR * 0.19, 1.0, c);
-        float taAng = rpmAngle(clamp(u_rpm, 0.0, 1.2) * 5000.0);
-        c = drawE39Needle(tq, taAng, mR * 0.865, mR * 0.205, mR * 0.04, mR * 0.021, 0.0, 1.0, c);
-    }
-
     gl_FragColor = c;
 }
 `;
 
-const E39DIAG = `precision mediump float;
-varying vec2 v_uv;
+// 9. Tachometer + Oil temp sub-dial needles & hubs (400x400 at 955,95).
+const E39NEEDLE_TACH = E39_PREC + `varying vec2 v_uv;
+uniform vec2 u_size;
+uniform float u_night;
+uniform float u_val;
+uniform float u_sub;
+` + E39_NEEDLE_CORE + `
 void main() {
-    gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0);
+    vec2 p = v_uv * u_size;
+    vec2 tC = vec2(200.0, 200.0);
+    float mR = 214.0;
+    vec2 tq = p - tC;
+    if (dot(tq, tq) > (mR * 0.92) * (mR * 0.92)) { gl_FragColor = vec4(0.0); return; }
+    vec2 oq = p - (tC + vec2(0.0, mR * 0.40));
+    vec4 c = drawHub(tq, mR * 0.162, vec4(0.0));
+    c = drawHub(oq, mR * 0.122, c);
+    float oilAng = 237.0 - clamp(u_sub, 0.0, 1.0) * 114.0;
+    c = drawE39Needle(oq, oilAng, mR * 0.555, -mR * 0.105, mR * 0.034, mR * 0.020, mR * 0.19, c);
+    float taAng = -124.6 + clamp(u_val, 0.0, 1.2) * 246.0;
+    c = drawE39Needle(tq, taAng, mR * 0.865, mR * 0.205, mR * 0.04, mR * 0.021, 0.0, c);
+    gl_FragColor = c;
 }
 `;
 
-module.exports = { shiftbar: SHIFTBAR, arc: ARC, revbar: REVBAR, lights: LIGHTS, fill: FILL, box: BOX, grid: GRID, segbar: SEGBAR, mdash: MDASH, mtach: MTACH, sdash: SDASH, e39dash: E39DASH, e39needles: E39NEEDLES, e39diag: E39DIAG, boxes: BOXES, atext: ATEXT };
+// 10. Side dial needle + hub shared by Fuel (224x224 at 133,286) & Coolant (224x224 at 1623,286).
+const E39NEEDLE_SIDE = E39_PREC + `varying vec2 v_uv;
+uniform vec2 u_size;
+uniform float u_night;
+uniform float u_val;
+` + E39_NEEDLE_CORE + `
+void main() {
+    vec2 p = v_uv * u_size;
+    vec2 dC = vec2(112.0, 112.0);
+    float fR = 118.0;
+    vec2 dq = p - dC;
+    if (dot(dq, dq) > (fR * 0.913 + 0.5) * (fR * 0.913 + 0.5)) { gl_FragColor = vec4(0.0); return; }
+    vec2 pq = p - (dC + vec2(0.0, fR * 0.44));
+    vec4 c = drawHub(pq, fR * 0.235, vec4(0.0));
+    float ang = -54.0 + clamp(u_val, 0.0, 1.0) * 108.0;
+    c = drawE39Needle(pq, ang, fR * 0.90, fR * 0.20, fR * 0.068, fR * 0.040, 0.0, c);
+    gl_FragColor = c;
+}
+`;
+
+module.exports = {
+    shiftbar: SHIFTBAR,
+    arc: ARC,
+    revbar: REVBAR,
+    lights: LIGHTS,
+    fill: FILL,
+    box: BOX,
+    grid: GRID,
+    segbar: SEGBAR,
+    mdash: MDASH,
+    mtach: MTACH,
+    sdash: SDASH,
+    boxes: BOXES,
+    atext: ATEXT,
+    e39panel: E39PANEL,
+    e39dial_fuel: E39DIAL_FUEL,
+    e39dial_coolant: E39DIAL_COOLANT,
+    e39dial_speed: E39DIAL_SPEED,
+    e39dial_tach: E39DIAL_TACH,
+    e39indicators: E39INDICATORS,
+    e39strip: E39STRIP,
+    e39needle_speed: E39NEEDLE_SPEED,
+    e39needle_tach: E39NEEDLE_TACH,
+    e39needle_side: E39NEEDLE_SIDE,
+};

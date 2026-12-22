@@ -56,7 +56,7 @@ assert.strictEqual(Car.engineRpm(undefined, 400), undefined);
 
 /* A live vehicle state is unknown until BMW sends a recognised value. */
 {
-    let vehicleStateHandler, vehicleStateAvailability;
+    let vehicleStateHandler, vehicleStateNoCrcHandler, vehicleStateAvailability;
     const ctx = {
         spec: { config: {} },
         log: { info: function () {}, warn: function () {} },
@@ -64,12 +64,15 @@ assert.strictEqual(Car.engineRpm(undefined, 400), undefined);
         signals: {
             watch: function (iface, instance, handlers, log, options) {
                 vehicleStateHandler = handlers.VehicleCondition;
+                vehicleStateNoCrcHandler = handlers.vehicleConditionNoCrc;
                 vehicleStateAvailability = options && options.onAvailability;
                 return Promise.resolve({ available: true, availabilityMonitored: true, shutdown: function () {} });
             }
         }
     };
     const car = new Car(ctx, ['condition']);
+    assert.strictEqual(typeof vehicleStateNoCrcHandler, 'function',
+        'Car must subscribe to vehicleConditionNoCrc alongside VehicleCondition for BMW MGU compatibility');
     assert.strictEqual(car.data().conditionKnown, false,
         'the initial live state must fail closed until BMW reports vehicle condition');
     const transitions = [];
@@ -92,9 +95,9 @@ assert.strictEqual(Car.engineRpm(undefined, 400), undefined);
     vehicleStateAvailability(true);
     assert.strictEqual(car.data().conditionKnown, false,
         'provider recovery alone does not reuse a stale vehicle state');
-    vehicleStateHandler({ statusConditionVehicle: 'FAHREN' });
+    vehicleStateNoCrcHandler({ statusConditionVehicle: 'FAHREN' });
     assert.strictEqual(car.data().conditionKnown, true,
-        'a fresh vehicle-state event is required to reopen the gate');
+        'a fresh vehicleConditionNoCrc event reopens the gate on head units publishing NoCrc');
     vehicleStateHandler({ statusConditionVehicle: 15 });
     assert.strictEqual(car.data().conditionKnown, false,
         'an explicit no-value state closes the vehicle gate again');
